@@ -4,8 +4,11 @@
 Usage: patch-kernel.py <kernel-package-dir> <fragment> <pkgrel>
 
 - Copies the fragment into the package as cilium.config and adds it to source=.
+- Fragment lines are either `CONFIG_X=y|m` (must end up enabled) or
+  `# CONFIG_X is not set` (must end up disabled).
 - In prepare(): merges the fragment into .config, then runs olddefconfig.
-- Adds a check after olddefconfig that fails the build if an option is missing.
+- Adds a check after olddefconfig that fails the build if any line is not honored.
+- Adds makedepends needed for BTF (pahole, elfutils-dev) if missing.
 - Sets pkgrel so the local build wins over the binary repo package.
 Checksums are updated afterwards with `pmbootstrap checksum`.
 """
@@ -26,24 +29,35 @@ assert n == 1, "pkgrel line not found"
 text, n = re.subn(r'(\nsource="\n)', r'\1\tcilium.config\n', text, count=1)
 assert n == 1, "source= block not found"
 
+m = re.search(r'\nmakedepends="\n(.*?)"\n', text, flags=re.S)
+assert m, "makedepends block not found"
+have = set(m.group(1).split())
+extra = [d for d in ("pahole", "elfutils-dev") if d not in have]
+if extra:
+    text = text.replace('\nmakedepends="\n', '\nmakedepends="\n' + "".join(f"\t{d}\n" for d in extra), 1)
+
 old = '\tcp "$srcdir/config-$_flavor.$CARCH" .config\n'
 assert old in text, "prepare() config copy line not found"
 new = old + (
-    '\t# M-526: enable options needed by Cilium (see cilium.config)\n'
-    '\tgrep -E \'^CONFIG_[A-Z0-9_]+=\' "$srcdir/cilium.config" | while IFS== read -r key val; do\n'
+    '\t# M-526: apply cilium.config (CONFIG_X=y|m to enable, "# CONFIG_X is not set" to disable)\n'
+    '\tgrep -oE \'^(# )?CONFIG_[A-Z0-9_]+\' "$srcdir/cilium.config" | sed \'s/^# //\' | while read -r key; do\n'
     '\t\tsed -i -e "/^$key=/d" -e "/^# $key is not set/d" .config\n'
-    '\t\techo "$key=$val" >> .config\n'
     '\tdone\n'
+    '\tgrep -E \'^CONFIG_[A-Z0-9_]+=|^# CONFIG_[A-Z0-9_]+ is not set$\' "$srcdir/cilium.config" >> .config\n'
     '\tmake ARCH="$_carch" LLVM=1 olddefconfig\n'
     '\tmissing=0\n'
-    '\tfor line in $(grep -E \'^CONFIG_[A-Z0-9_]+=\' "$srcdir/cilium.config"); do\n'
-    '\t\tkey="${line%%=*}"\n'
+    '\tfor key in $(grep -oE \'^CONFIG_[A-Z0-9_]+\' "$srcdir/cilium.config"); do\n'
     '\t\tif ! grep -qE "^$key=(y|m)$" .config; then\n'
     '\t\t\techo "M-526: $key missing after olddefconfig"; missing=1\n'
+    '\t\tfi\n'
+    '\tdone\n'
+    '\tfor key in $(grep -oE \'^# CONFIG_[A-Z0-9_]+ is not set$\' "$srcdir/cilium.config" | cut -d" " -f2); do\n'
+    '\t\tif grep -qE "^$key=" .config; then\n'
+    '\t\t\techo "M-526: $key still enabled after olddefconfig"; missing=1\n'
     '\t\tfi\n'
     '\tdone\n'
     '\t[ "$missing" = 0 ] || return 1\n'
 )
 text = text.replace(old, new, 1)
 apkbuild.write_text(text)
-print(f"patched {apkbuild}: pkgrel={pkgrel}, fragment={fragment.name}")
+print(f"patched {apkbuild}: pkgrel={pkgrel}, fragment={fragment.name}, extra makedepends={extra}")

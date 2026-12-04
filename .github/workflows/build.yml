@@ -9,7 +9,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: build
+  group: build-${{ github.sha }}
   cancel-in-progress: false
 
 env:
@@ -17,14 +17,14 @@ env:
   PMAPORTS_BRANCH: "v26.06"
   DEVICE: "xiaomi-polaris"
   KERNEL_PKG: "linux-postmarketos-qcom-sdm845"
-  KERNEL_PKGREL: "100"
+  KERNEL_PKGREL: "101"
   PMOS_USER: "mouse"
   PMOS_HOSTNAME: "mix2s"
 
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 330
+    timeout-minutes: 355
     steps:
       - uses: actions/checkout@v4
 
@@ -110,6 +110,10 @@ jobs:
             if grep -qE "^$key=(y|m)$" kernel.config; then echo "ok $(grep -E "^$key=" kernel.config)"
             else echo "MISSING $key"; fi
           done | tee kernel-options.txt
+          for key in $(grep -oE '^# CONFIG_[A-Z0-9_]+ is not set$' kernel/cilium.config | cut -d' ' -f2); do
+            if grep -qE "^$key=" kernel.config; then echo "MISSING (still set) $key"
+            else echo "ok $key is not set"; fi
+          done | tee -a kernel-options.txt
           ! grep -q MISSING kernel-options.txt
 
       - name: Collect artifacts
@@ -119,7 +123,8 @@ jobs:
           cp -L "/tmp/postmarketOS-export/$DEVICE.img" "out/$DEVICE.img"
           cp kernel.config kernel-options.txt build-info.txt out/
           echo "pmbootstrap $PMB_TAG, device $DEVICE, kernel $KERNEL_PKG r$KERNEL_PKGREL" >> out/build-info.txt
-          zstd -T0 -19 --rm "out/$DEVICE.img"
+          find "$HOME/.local/var/pmbootstrap/packages" -name "$KERNEL_PKG-*-r$KERNEL_PKGREL.apk" -exec cp {} out/ \;
+          (cd out && zip -6 -m "$DEVICE.img.zip" "$DEVICE.img")
           (cd out && sha256sum * > SHA256SUMS && cat SHA256SUMS)
           ls -la out
 
@@ -129,4 +134,4 @@ jobs:
         run: |
           tag="build-${GITHUB_RUN_NUMBER}"
           gh release create "$tag" out/* --title "$tag ($(git rev-parse --short HEAD))" \
-            --notes "pmOS $PMAPORTS_BRANCH $DEVICE, systemd, console UI, kernel with kernel/cilium.config. Commit $(git rev-parse HEAD)."
+            --notes "pmOS $PMAPORTS_BRANCH $DEVICE, systemd, console UI, kernel r$KERNEL_PKGREL with kernel/cilium.config. Rootfs image is zipped (Windows Expand-Archive works); the kernel .apk is for in-place upgrades (apk add --allow-untrusted). Commit $(git rev-parse HEAD)."
