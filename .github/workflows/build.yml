@@ -68,6 +68,12 @@ jobs:
           EOF
           sed -i 's/^ *//' "$HOME/.config/pmbootstrap_v3.cfg"
           cat "$HOME/.config/pmbootstrap_v3.cfg"
+          # what 'pmbootstrap init' would create: the work dir with its version file
+          work="$HOME/.local/var/pmbootstrap"
+          mkdir -p "$work"
+          sed -n 's/^work_version = \([0-9]*\)$/\1/p' "$HOME/pmbootstrap/pmb/config/__init__.py" > "$work/version"
+          test -s "$work/version"
+          cat "$work/version"
 
       - name: Build kernel
         run: |
