@@ -1,0 +1,119 @@
+name: build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build
+  cancel-in-progress: false
+
+env:
+  PMB_TAG: "3.13.0"
+  PMAPORTS_BRANCH: "v26.06"
+  DEVICE: "xiaomi-polaris"
+  KERNEL_PKG: "linux-postmarketos-qcom-sdm845"
+  KERNEL_PKGREL: "100"
+  PMOS_USER: "mouse"
+  PMOS_HOSTNAME: "mix2s"
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Install pmbootstrap
+        run: |
+          git clone --depth 1 --branch "$PMB_TAG" https://gitlab.postmarketos.org/postmarketOS/pmbootstrap.git "$HOME/pmbootstrap"
+          mkdir -p "$HOME/.local/bin"
+          ln -s "$HOME/pmbootstrap/pmbootstrap.py" "$HOME/.local/bin/pmbootstrap"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Fetch pmaports and patch kernel
+        run: |
+          git clone --depth 1 --branch "$PMAPORTS_BRANCH" https://gitlab.postmarketos.org/postmarketOS/pmaports.git "$HOME/pmaports"
+          git -C "$HOME/pmaports" log -1 --format='pmaports %H %cd' | tee build-info.txt
+          python3 -I scripts/patch-kernel.py "$HOME/pmaports/device/community/$KERNEL_PKG" kernel/cilium.config "$KERNEL_PKGREL"
+          git -C "$HOME/pmaports" -c user.name=ci -c user.email=ci@localhost commit -qam "M-526: kernel options for Cilium"
+
+      - name: Write pmbootstrap config
+        run: |
+          mkdir -p "$HOME/.config" "$HOME/.ssh"
+          cp keys/*.pub "$HOME/.ssh/"
+          cat > "$HOME/.config/pmbootstrap_v3.cfg" <<EOF
+          [pmbootstrap]
+          aports = $HOME/pmaports
+          device = $DEVICE
+          ui = console
+          service_manager = systemd
+          extra_packages = openssh-server,iproute2
+          ssh_keys = True
+          user = $PMOS_USER
+          hostname = $PMOS_HOSTNAME
+          timezone = Asia/Shanghai
+          is_default_channel = False
+          build_pkgs_on_install = True
+          jobs = $(nproc)
+          EOF
+          sed -i 's/^ *//' "$HOME/.config/pmbootstrap_v3.cfg"
+          cat "$HOME/.config/pmbootstrap_v3.cfg"
+
+      - name: Build kernel
+        run: |
+          pmbootstrap -y checksum "$KERNEL_PKG"
+          pmbootstrap -y build --arch aarch64 --force "$KERNEL_PKG"
+
+      - name: Build image
+        env:
+          PMOS_PASSWORD: ${{ secrets.PMOS_PASSWORD }}
+        run: |
+          test -n "$PMOS_PASSWORD"
+          pmbootstrap -y install --password "$PMOS_PASSWORD"
+          pmbootstrap -y export
+          ls -laL /tmp/postmarketOS-export/
+
+      - name: Verify kernel in image
+        run: |
+          root="$HOME/.local/var/pmbootstrap/chroot_rootfs_$DEVICE"
+          sudo grep -A1 -x "P:$KERNEL_PKG" "$root/lib/apk/db/installed" | tee -a build-info.txt
+          sudo grep -A1 -x "P:$KERNEL_PKG" "$root/lib/apk/db/installed" | grep -qx "V:.*-r$KERNEL_PKGREL"
+          sudo cp "$root/boot/vmlinuz" vmlinuz && sudo chown "$(id -u)" vmlinuz
+          # IKCONFIG is enabled; extract the embedded config from the kernel image
+          curl -fsSL -o extract-ikconfig https://raw.githubusercontent.com/torvalds/linux/v7.0/scripts/extract-ikconfig
+          bash extract-ikconfig vmlinuz > kernel.config
+          grep -E '^# Linux/arm64' kernel.config | tee -a build-info.txt
+          for key in $(grep -oE '^CONFIG_[A-Z0-9_]+' kernel/cilium.config); do
+            if grep -qE "^$key=(y|m)$" kernel.config; then echo "ok $(grep -E "^$key=" kernel.config)"
+            else echo "MISSING $key"; fi
+          done | tee kernel-options.txt
+          ! grep -q MISSING kernel-options.txt
+
+      - name: Collect artifacts
+        run: |
+          mkdir -p out
+          cp -L "/tmp/postmarketOS-export/boot.img" out/boot.img
+          cp -L "/tmp/postmarketOS-export/$DEVICE.img" "out/$DEVICE.img"
+          cp kernel.config kernel-options.txt build-info.txt out/
+          echo "pmbootstrap $PMB_TAG, device $DEVICE, kernel $KERNEL_PKG r$KERNEL_PKGREL" >> out/build-info.txt
+          zstd -T0 -19 --rm "out/$DEVICE.img"
+          (cd out && sha256sum * > SHA256SUMS && cat SHA256SUMS)
+          ls -la out
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="build-${GITHUB_RUN_NUMBER}"
+          gh release create "$tag" out/* --title "$tag ($(git rev-parse --short HEAD))" \
+            --notes "pmOS $PMAPORTS_BRANCH $DEVICE, systemd, console UI, kernel with kernel/cilium.config. Commit $(git rev-parse HEAD)."
