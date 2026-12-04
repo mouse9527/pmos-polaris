@@ -43,6 +43,9 @@ jobs:
       - name: Fetch pmaports and patch kernel
         run: |
           git clone --depth 1 --branch "$PMAPORTS_BRANCH" https://gitlab.nura.eco/nura/pmaports.git "$HOME/pmaports"
+          # pmbootstrap reads channels.cfg from <remote>/main
+          git -C "$HOME/pmaports" fetch --depth 1 origin main:refs/remotes/origin/main
+          git -C "$HOME/pmaports" show origin/main:channels.cfg | grep -A3 "^\[$PMAPORTS_BRANCH\]"
           git -C "$HOME/pmaports" log -1 --format='pmaports %H %cd' | tee build-info.txt
           python3 -I scripts/patch-kernel.py "$HOME/pmaports/device/community/$KERNEL_PKG" kernel/cilium.config "$KERNEL_PKGREL"
           git -C "$HOME/pmaports" -c user.name=ci -c user.email=ci@localhost commit -qam "M-526: kernel options for Cilium"
@@ -75,9 +78,13 @@ jobs:
           test -s "$work/version"
           cat "$work/version"
 
-      - name: Build kernel
+      - name: Kernel checksum (sets up native chroot, downloads sources)
         run: |
           pmbootstrap -y checksum "$KERNEL_PKG"
+          git -C "$HOME/pmaports" diff --stat
+
+      - name: Build kernel
+        run: |
           pmbootstrap -y build --arch aarch64 --force "$KERNEL_PKG"
 
       - name: Build image
