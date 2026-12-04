@@ -26,13 +26,19 @@ shutil.copy(fragment, pkgdir / "cilium.config")
 text, n = re.subn(r"^pkgrel=\d+$", f"pkgrel={pkgrel}", text, flags=re.M)
 assert n == 1, "pkgrel line not found"
 
-text, n = re.subn(r'(\nsource="\n)', r'\1\tcilium.config\n', text, count=1)
+# extra kernel patches next to the fragment (e.g. backported from pmaports main);
+# abuild's default_prepare applies every *.patch listed in source=
+patches = sorted(fragment.parent.glob("*.patch"))
+for patch in patches:
+    shutil.copy(patch, pkgdir / patch.name)
+src_add = "\tcilium.config\n" + "".join(f"\t{x.name}\n" for x in patches)
+text, n = re.subn(r'(\nsource="\n)', lambda m: m.group(1) + src_add, text, count=1)
 assert n == 1, "source= block not found"
 
 m = re.search(r'\nmakedepends="\n(.*?)"\n', text, flags=re.S)
 assert m, "makedepends block not found"
 have = set(m.group(1).split())
-extra = [d for d in ("pahole", "elfutils-dev") if d not in have]
+extra = [d for d in ("pahole", "elfutils-dev", "linux-headers") if d not in have]
 if extra:
     text = text.replace('\nmakedepends="\n', '\nmakedepends="\n' + "".join(f"\t{d}\n" for d in extra), 1)
 
@@ -60,4 +66,4 @@ new = old + (
 )
 text = text.replace(old, new, 1)
 apkbuild.write_text(text)
-print(f"patched {apkbuild}: pkgrel={pkgrel}, fragment={fragment.name}, extra makedepends={extra}")
+print(f"patched {apkbuild}: pkgrel={pkgrel}, fragment={fragment.name}, patches={[x.name for x in patches]}, extra makedepends={extra}")
