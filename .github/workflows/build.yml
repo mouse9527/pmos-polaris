@@ -35,14 +35,14 @@ jobs:
 
       - name: Install pmbootstrap
         run: |
-          git clone --depth 1 --branch "$PMB_TAG" https://gitlab.postmarketos.org/postmarketOS/pmbootstrap.git "$HOME/pmbootstrap"
+          git clone --depth 1 --branch "$PMB_TAG" https://gitlab.nura.eco/nura/pmbootstrap.git "$HOME/pmbootstrap"
           mkdir -p "$HOME/.local/bin"
           ln -s "$HOME/pmbootstrap/pmbootstrap.py" "$HOME/.local/bin/pmbootstrap"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
       - name: Fetch pmaports and patch kernel
         run: |
-          git clone --depth 1 --branch "$PMAPORTS_BRANCH" https://gitlab.postmarketos.org/postmarketOS/pmaports.git "$HOME/pmaports"
+          git clone --depth 1 --branch "$PMAPORTS_BRANCH" https://gitlab.nura.eco/nura/pmaports.git "$HOME/pmaports"
           git -C "$HOME/pmaports" log -1 --format='pmaports %H %cd' | tee build-info.txt
           python3 -I scripts/patch-kernel.py "$HOME/pmaports/device/community/$KERNEL_PKG" kernel/cilium.config "$KERNEL_PKGREL"
           git -C "$HOME/pmaports" -c user.name=ci -c user.email=ci@localhost commit -qam "M-526: kernel options for Cilium"
