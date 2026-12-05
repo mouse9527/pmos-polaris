@@ -13,12 +13,14 @@ The [build workflow](.github/workflows/build.yml) runs on GitHub Actions. Nothin
 - `openssh-server` is preinstalled. SSH access uses the public key in `keys/`.
 - The kernel is `linux-postmarketos-qcom-sdm845`, rebuilt with the options in [`kernel/cilium.config`](kernel/cilium.config). Those options are what Cilium 1.20 needs for this cluster's settings: vxlan tunnel, L7 proxy, and iptables masquerade.
   - `scripts/patch-kernel.py` merges the options in `prepare()` and runs `olddefconfig`. If any option is missing afterwards, the build fails.
-  - `pkgrel` is set to `100`, so this local kernel wins over the r0 package in the binary repo.
-- After the image is built, the workflow extracts the config embedded in the kernel (IKCONFIG). It checks every option again and records the results in `kernel-options.txt`.
+  - `pkgrel` is set in the workflow (`KERNEL_PKGREL`, currently `102`), so this local kernel wins over the r0 package in the binary repo.
+  - Every `kernel/*.patch` is added to the kernel package. `0001-arm64-dts-polaris-enable-charger-and-fuel-gauge.patch` enables the PMI8998 charger and fuel gauge in the polaris device tree (same as beryllium), so the battery shows up in `/sys/class/power_supply`.
+- `scripts/patch-firmware.py` adds `Xiaomi/polaris -> polaris` symlinks to `firmware-xiaomi-polaris` (pkgrel `100`). The kernel 7.x device tree asks for `qcom/sdm845/Xiaomi/polaris/*` and `qca/Xiaomi/polaris/*`, but the v26.06 package installs into `.../polaris/`.
+- After the image is built, the workflow extracts the config embedded in the kernel (IKCONFIG). It checks every option again and records the results in `kernel-options.txt`. It also checks the firmware paths and the charger and fuel gauge nodes in the compiled DTB, and records the results in `firmware-check.txt`.
 - Each run publishes a GitHub release `build-<run>` with these files:
   - `boot.img`
   - `xiaomi-polaris.img.zst` (sparse rootfs for the `userdata` partition)
-  - `kernel.config`, `kernel-options.txt`, `build-info.txt`
+  - `kernel.config`, `kernel-options.txt`, `firmware-check.txt`, `polaris.dts` (decompiled DTB), `build-info.txt`
   - `SHA256SUMS`
 
 The user password comes from the `PMOS_PASSWORD` repository secret.

@@ -17,7 +17,9 @@ env:
   PMAPORTS_BRANCH: "v26.06"
   DEVICE: "xiaomi-polaris"
   KERNEL_PKG: "linux-postmarketos-qcom-sdm845"
-  KERNEL_PKGREL: "101"
+  KERNEL_PKGREL: "102"
+  FW_PKG: "firmware-xiaomi-polaris"
+  FW_PKGREL: "100"
   PMOS_USER: "mouse"
   PMOS_HOSTNAME: "mix2s"
 
@@ -48,7 +50,8 @@ jobs:
           git -C "$HOME/pmaports" show origin/main:channels.cfg | grep -A3 "^\[$PMAPORTS_BRANCH\]"
           git -C "$HOME/pmaports" log -1 --format='pmaports %H %cd' | tee build-info.txt
           python3 -I scripts/patch-kernel.py "$HOME/pmaports/device/community/$KERNEL_PKG" kernel/cilium.config "$KERNEL_PKGREL"
-          git -C "$HOME/pmaports" -c user.name=ci -c user.email=ci@localhost commit -qam "M-526: kernel options for Cilium"
+          python3 -I scripts/patch-firmware.py "$HOME/pmaports/device/testing/$FW_PKG" "$FW_PKGREL"
+          git -C "$HOME/pmaports" -c user.name=ci -c user.email=ci@localhost commit -qam "M-526: kernel options for Cilium, polaris DT charger/fg, firmware paths"
 
       - name: Write pmbootstrap config
         run: |
@@ -87,6 +90,12 @@ jobs:
         run: |
           pmbootstrap -y build --arch aarch64 --force "$KERNEL_PKG"
 
+      - name: Build firmware package
+        # firmware-xiaomi-polaris is only a runtime dependency of the device
+        # package, so build_pkgs_on_install would install the r0 binary package
+        run: |
+          pmbootstrap -y build --arch aarch64 "$FW_PKG"
+
       - name: Build image
         env:
           PMOS_PASSWORD: ${{ secrets.PMOS_PASSWORD }}
@@ -103,7 +112,7 @@ jobs:
           sudo grep -A1 -x "P:$KERNEL_PKG" "$root/lib/apk/db/installed" | grep -qx "V:.*-r$KERNEL_PKGREL"
           sudo cp "$root/boot/vmlinuz" vmlinuz && sudo chown "$(id -u)" vmlinuz
           # IKCONFIG is enabled; extract the embedded config from the kernel image
-          curl -fsSL -o extract-ikconfig https://raw.githubusercontent.com/torvalds/linux/v7.0/scripts/extract-ikconfig
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 10 -o extract-ikconfig https://raw.githubusercontent.com/torvalds/linux/v7.0/scripts/extract-ikconfig
           bash extract-ikconfig vmlinuz > kernel.config
           grep -E '^# Linux/arm64' kernel.config | tee -a build-info.txt
           for key in $(grep -oE '^CONFIG_[A-Z0-9_]+' kernel/cilium.config); do
@@ -114,15 +123,50 @@ jobs:
             if grep -qE "^$key=" kernel.config; then echo "MISSING (still set) $key"
             else echo "ok $key is not set"; fi
           done | tee -a kernel-options.txt
-          ! grep -q MISSING kernel-options.txt
+          # `! cmd` in the middle of a script does not trip `set -e`; fail explicitly
+          if grep -q MISSING kernel-options.txt; then echo "kernel options missing, see kernel-options.txt"; exit 1; fi
+          # M-545: firmware package with the Xiaomi/polaris symlinks
+          sudo grep -A1 -x "P:$FW_PKG" "$root/lib/apk/db/installed" | tee -a build-info.txt
+          sudo grep -A1 -x "P:$FW_PKG" "$root/lib/apk/db/installed" | grep -qx "V:.*-r$FW_PKGREL"
+          fwdir="$root/lib/firmware"; [ -L "$root/lib" ] && fwdir="$root/usr/lib/firmware"
+          for f in qcom/sdm845/Xiaomi/polaris/cdsp.mbn qcom/sdm845/Xiaomi/polaris/adsp.mbn \
+                   qcom/sdm845/Xiaomi/polaris/mba.mbn qcom/sdm845/Xiaomi/polaris/modem.mbn \
+                   qcom/sdm845/Xiaomi/polaris/ipa_fws.mbn qcom/sdm845/Xiaomi/polaris/venus.mbn \
+                   qcom/sdm845/Xiaomi/polaris/a630_zap.mbn qca/Xiaomi/polaris/crnv21.bin; do
+            if sudo test -s "$fwdir/$f"; then echo "ok firmware $f"; else echo "MISSING firmware $f"; fi
+          done | tee firmware-check.txt
+          # M-545: charger and fuel gauge enabled in the polaris DTB, checked per node path.
+          # A path that moves or a property that is missing makes fdtget fail, which is reported as MISSING.
+          sudo apt-get install -y -qq device-tree-compiler > /dev/null
+          dtb="$root/boot/dtbs/qcom/sdm845-xiaomi-polaris.dtb"
+          sudo cp "$dtb" polaris.dtb && sudo chown "$(id -u)" polaris.dtb
+          dtc -I dtb -O dts -q polaris.dtb > polaris.dts
+          chg=/soc@0/spmi@c440000/pmic@2/charger@1000
+          fg=/soc@0/spmi@c440000/pmic@2/fuel-gauge@4000
+          get() { fdtget -t "$1" polaris.dtb "$2" "$3" 2>/dev/null || echo "<none>"; }
+          check() { # name actual expected
+            if [ "$2" = "$3" ] && [ "$2" != "<none>" ]; then echo "ok dtb $1 = $2"; else echo "MISSING dtb $1 = $2 (want $3)"; fi
+          }
+          bat=$(get u /battery phandle)
+          chg_ph=$(get u "$chg" phandle)
+          {
+            check "$chg compatible" "$(get s "$chg" compatible)" qcom,pmi8998-charger
+            check "$chg status" "$(get s "$chg" status)" okay
+            check "$chg monitored-battery -> /battery" "$(get u "$chg" monitored-battery)" "$bat"
+            check "$fg compatible" "$(get s "$fg" compatible)" qcom,pmi8998-fg
+            check "$fg status" "$(get s "$fg" status)" okay
+            check "$fg monitored-battery -> /battery" "$(get u "$fg" monitored-battery)" "$bat"
+            check "$fg power-supplies -> charger" "$(get u "$fg" power-supplies)" "$chg_ph"
+          } | tee -a firmware-check.txt
+          if grep -q MISSING firmware-check.txt; then echo "firmware or DTB check failed, see firmware-check.txt"; exit 1; fi
 
       - name: Collect artifacts
         run: |
           mkdir -p out
           cp -L "/tmp/postmarketOS-export/boot.img" out/boot.img
           cp -L "/tmp/postmarketOS-export/$DEVICE.img" "out/$DEVICE.img"
-          cp kernel.config kernel-options.txt build-info.txt out/
-          echo "pmbootstrap $PMB_TAG, device $DEVICE, kernel $KERNEL_PKG r$KERNEL_PKGREL" >> out/build-info.txt
+          cp kernel.config kernel-options.txt firmware-check.txt polaris.dts build-info.txt out/
+          echo "pmbootstrap $PMB_TAG, device $DEVICE, kernel $KERNEL_PKG r$KERNEL_PKGREL, $FW_PKG r$FW_PKGREL" >> out/build-info.txt
           find "$HOME/.local/var/pmbootstrap/packages" -name "$KERNEL_PKG-*-r$KERNEL_PKGREL.apk" -exec cp {} out/ \;
           (cd out && zip -6 -m "$DEVICE.img.zip" "$DEVICE.img")
           (cd out && sha256sum * > SHA256SUMS && cat SHA256SUMS)
