@@ -1,0 +1,27 @@
+From: Mouse <mouse@Mouses-MacBook-Pro.local>
+Subject: [PATCH] drm/panel: nt35596s: power up the DSI host before panel prepare
+
+nt35596s_panel_prepare() sends the DCS init sequence, exit-sleep and
+display-on. Without prepare_prev_first the bridge chain prepares the panel
+before the msm DSI host is powered, so dsi_host_transfer() rejects every
+command with -EINVAL:
+
+  panel-jdi-nt35596s ae94000.dsi.0: failed to send DCS Init 1st Code: -22
+
+The panel then stays asleep and the screen is black (on polaris the WLED
+backlight also stays dark because it runs in CABC mode). Set
+prepare_prev_first like the other sdm845 DSI panels (ebbg-ft8719,
+novatek-nt36672a) do.
+
+M-559 (mouse9527/k8s#425).
+---
+--- a/drivers/gpu/drm/panel/panel-novatek-nt35596s.c
++++ b/drivers/gpu/drm/panel/panel-novatek-nt35596s.c
+@@ -476,6 +476,7 @@
+ 				     "failed to get reset gpio from DT\n");
+
+ 	drm_panel_init(&pinfo->base, dev, &panel_funcs, DRM_MODE_CONNECTOR_DSI);
++	pinfo->base.prepare_prev_first = true;
+
+ 	drm_panel_add(&pinfo->base);
+
