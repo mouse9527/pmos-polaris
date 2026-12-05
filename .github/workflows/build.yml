@@ -17,7 +17,9 @@ env:
   PMAPORTS_BRANCH: "v26.06"
   DEVICE: "xiaomi-polaris"
   KERNEL_PKG: "linux-postmarketos-qcom-sdm845"
-  KERNEL_PKGREL: "101"
+  KERNEL_PKGREL: "102"
+  FW_PKG: "firmware-xiaomi-polaris"
+  FW_PKGREL: "100"
   PMOS_USER: "mouse"
   PMOS_HOSTNAME: "mix2s"
 
@@ -48,7 +50,8 @@ jobs:
           git -C "$HOME/pmaports" show origin/main:channels.cfg | grep -A3 "^\[$PMAPORTS_BRANCH\]"
           git -C "$HOME/pmaports" log -1 --format='pmaports %H %cd' | tee build-info.txt
           python3 -I scripts/patch-kernel.py "$HOME/pmaports/device/community/$KERNEL_PKG" kernel/cilium.config "$KERNEL_PKGREL"
-          git -C "$HOME/pmaports" -c user.name=ci -c user.email=ci@localhost commit -qam "M-526: kernel options for Cilium"
+          python3 -I scripts/patch-firmware.py "$HOME/pmaports/device/testing/$FW_PKG" "$FW_PKGREL"
+          git -C "$HOME/pmaports" -c user.name=ci -c user.email=ci@localhost commit -qam "M-526: kernel options for Cilium, polaris DT charger/fg, firmware paths"
 
       - name: Write pmbootstrap config
         run: |
@@ -115,14 +118,33 @@ jobs:
             else echo "ok $key is not set"; fi
           done | tee -a kernel-options.txt
           ! grep -q MISSING kernel-options.txt
+          # M-545: firmware package with the Xiaomi/polaris symlinks
+          sudo grep -A1 -x "P:$FW_PKG" "$root/lib/apk/db/installed" | tee -a build-info.txt
+          sudo grep -A1 -x "P:$FW_PKG" "$root/lib/apk/db/installed" | grep -qx "V:.*-r$FW_PKGREL"
+          fwdir="$root/lib/firmware"; [ -L "$root/lib" ] && fwdir="$root/usr/lib/firmware"
+          for f in qcom/sdm845/Xiaomi/polaris/cdsp.mbn qcom/sdm845/Xiaomi/polaris/adsp.mbn \
+                   qcom/sdm845/Xiaomi/polaris/mba.mbn qcom/sdm845/Xiaomi/polaris/modem.mbn \
+                   qcom/sdm845/Xiaomi/polaris/ipa_fws.mbn qcom/sdm845/Xiaomi/polaris/venus.mbn \
+                   qcom/sdm845/Xiaomi/polaris/a630_zap.mbn qca/Xiaomi/polaris/crnv21.bin; do
+            if sudo test -s "$fwdir/$f"; then echo "ok firmware $f"; else echo "MISSING firmware $f"; fi
+          done | tee firmware-check.txt
+          # M-545: charger and fuel gauge enabled in the polaris DTB
+          sudo apt-get install -y -qq device-tree-compiler > /dev/null
+          dtc -I dtb -O dts -q "$root/boot/dtbs/qcom/sdm845-xiaomi-polaris.dtb" > polaris.dts
+          for node in charger@1000 fuel-gauge@4000; do
+            st=$(awk -v n="$node {" 'index($0, n) {f=1} f && /status = / {print; exit}' polaris.dts | tr -d ' \t;')
+            if [ "$st" = 'status="okay"' ]; then echo "ok dtb $node $st"; else echo "MISSING dtb $node ${st:-no status}"; fi
+          done | tee -a firmware-check.txt
+          grep -c 'monitored-battery' polaris.dts | sed 's/^/dtb monitored-battery count: /' | tee -a firmware-check.txt
+          ! grep -q MISSING firmware-check.txt
 
       - name: Collect artifacts
         run: |
           mkdir -p out
           cp -L "/tmp/postmarketOS-export/boot.img" out/boot.img
           cp -L "/tmp/postmarketOS-export/$DEVICE.img" "out/$DEVICE.img"
-          cp kernel.config kernel-options.txt build-info.txt out/
-          echo "pmbootstrap $PMB_TAG, device $DEVICE, kernel $KERNEL_PKG r$KERNEL_PKGREL" >> out/build-info.txt
+          cp kernel.config kernel-options.txt firmware-check.txt polaris.dts build-info.txt out/
+          echo "pmbootstrap $PMB_TAG, device $DEVICE, kernel $KERNEL_PKG r$KERNEL_PKGREL, $FW_PKG r$FW_PKGREL" >> out/build-info.txt
           find "$HOME/.local/var/pmbootstrap/packages" -name "$KERNEL_PKG-*-r$KERNEL_PKGREL.apk" -exec cp {} out/ \;
           (cd out && zip -6 -m "$DEVICE.img.zip" "$DEVICE.img")
           (cd out && sha256sum * > SHA256SUMS && cat SHA256SUMS)

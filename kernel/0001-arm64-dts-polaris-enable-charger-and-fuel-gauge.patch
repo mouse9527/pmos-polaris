@@ -1,0 +1,31 @@
+From: Mouse <mouse@Mouses-MacBook-Pro.local>
+Subject: [PATCH] arm64: dts: qcom: sdm845-xiaomi-polaris: enable charger and fuel gauge
+
+The polaris DT describes the battery but leaves the PMI8998 charger and
+fuel gauge disabled, so /sys/class/power_supply is empty. Enable both the
+same way sdm845-xiaomi-beryllium-common.dtsi does.
+
+M-526 / M-545 (mouse9527/k8s#425).
+---
+--- a/arch/arm64/boot/dts/qcom/sdm845-xiaomi-polaris.dts
++++ b/arch/arm64/boot/dts/qcom/sdm845-xiaomi-polaris.dts
+@@ -510,6 +510,19 @@
+ 	status = "okay";
+ };
+ 
++&pmi8998_charger {
++	monitored-battery = <&battery>;
++
++	status = "okay";
++};
++
++&pmi8998_fg {
++	power-supplies = <&pmi8998_charger>;
++	monitored-battery = <&battery>;
++
++	status = "okay";
++};
++
+ &pmi8998_wled {
+ 	qcom,current-limit-microamp = <20000>;
+ 	qcom,current-boost-limit = <970>;
