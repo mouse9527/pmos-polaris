@@ -17,7 +17,7 @@ env:
   PMAPORTS_BRANCH: "v26.06"
   DEVICE: "xiaomi-polaris"
   KERNEL_PKG: "linux-postmarketos-qcom-sdm845"
-  KERNEL_PKGREL: "102"
+  KERNEL_PKGREL: "103"
   FW_PKG: "firmware-xiaomi-polaris"
   FW_PKGREL: "100"
   PMOS_USER: "mouse"
@@ -142,6 +142,9 @@ jobs:
             if [ "$st" = 'status="okay"' ]; then echo "ok dtb $node $st"; else echo "MISSING dtb $node ${st:-no status}"; fi
           done | tee -a firmware-check.txt
           grep -c 'monitored-battery' polaris.dts | sed 's/^/dtb monitored-battery count: /' | tee -a firmware-check.txt
+          # M-560 pilot: dwc3 in host mode
+          if grep -q 'dr_mode = "host";' polaris.dts && ! grep -q 'dr_mode = "peripheral";' polaris.dts; then echo 'ok dtb dr_mode host'
+          else echo 'MISSING dtb dr_mode host'; fi | tee -a firmware-check.txt
           ! grep -q MISSING firmware-check.txt
 
       - name: Collect artifacts
