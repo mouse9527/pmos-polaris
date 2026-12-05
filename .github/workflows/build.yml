@@ -17,7 +17,7 @@ env:
   PMAPORTS_BRANCH: "v26.06"
   DEVICE: "xiaomi-polaris"
   KERNEL_PKG: "linux-postmarketos-qcom-sdm845"
-  KERNEL_PKGREL: "102"
+  KERNEL_PKGREL: "103"
   FW_PKG: "firmware-xiaomi-polaris"
   FW_PKGREL: "100"
   PMOS_USER: "mouse"
