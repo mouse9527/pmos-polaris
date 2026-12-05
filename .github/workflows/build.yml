@@ -123,7 +123,8 @@ jobs:
             if grep -qE "^$key=" kernel.config; then echo "MISSING (still set) $key"
             else echo "ok $key is not set"; fi
           done | tee -a kernel-options.txt
-          ! grep -q MISSING kernel-options.txt
+          # `! cmd` in the middle of a script does not trip `set -e`; fail explicitly
+          if grep -q MISSING kernel-options.txt; then echo "kernel options missing, see kernel-options.txt"; exit 1; fi
           # M-545: firmware package with the Xiaomi/polaris symlinks
           sudo grep -A1 -x "P:$FW_PKG" "$root/lib/apk/db/installed" | tee -a build-info.txt
           sudo grep -A1 -x "P:$FW_PKG" "$root/lib/apk/db/installed" | grep -qx "V:.*-r$FW_PKGREL"
@@ -134,15 +135,30 @@ jobs:
                    qcom/sdm845/Xiaomi/polaris/a630_zap.mbn qca/Xiaomi/polaris/crnv21.bin; do
             if sudo test -s "$fwdir/$f"; then echo "ok firmware $f"; else echo "MISSING firmware $f"; fi
           done | tee firmware-check.txt
-          # M-545: charger and fuel gauge enabled in the polaris DTB
+          # M-545: charger and fuel gauge enabled in the polaris DTB, checked per node path.
+          # A path that moves or a property that is missing makes fdtget fail, which is reported as MISSING.
           sudo apt-get install -y -qq device-tree-compiler > /dev/null
-          dtc -I dtb -O dts -q "$root/boot/dtbs/qcom/sdm845-xiaomi-polaris.dtb" > polaris.dts
-          for node in charger@1000 fuel-gauge@4000; do
-            st=$(awk -v n="$node {" 'index($0, n) {f=1} f && /status = / {print; exit}' polaris.dts | tr -d ' \t;')
-            if [ "$st" = 'status="okay"' ]; then echo "ok dtb $node $st"; else echo "MISSING dtb $node ${st:-no status}"; fi
-          done | tee -a firmware-check.txt
-          grep -c 'monitored-battery' polaris.dts | sed 's/^/dtb monitored-battery count: /' | tee -a firmware-check.txt
-          ! grep -q MISSING firmware-check.txt
+          dtb="$root/boot/dtbs/qcom/sdm845-xiaomi-polaris.dtb"
+          sudo cp "$dtb" polaris.dtb && sudo chown "$(id -u)" polaris.dtb
+          dtc -I dtb -O dts -q polaris.dtb > polaris.dts
+          chg=/soc@0/spmi@c440000/pmic@2/charger@1000
+          fg=/soc@0/spmi@c440000/pmic@2/fuel-gauge@4000
+          get() { fdtget -t "$1" polaris.dtb "$2" "$3" 2>/dev/null || echo "<none>"; }
+          check() { # name actual expected
+            if [ "$2" = "$3" ] && [ "$2" != "<none>" ]; then echo "ok dtb $1 = $2"; else echo "MISSING dtb $1 = $2 (want $3)"; fi
+          }
+          bat=$(get u /battery phandle)
+          chg_ph=$(get u "$chg" phandle)
+          {
+            check "$chg compatible" "$(get s "$chg" compatible)" qcom,pmi8998-charger
+            check "$chg status" "$(get s "$chg" status)" okay
+            check "$chg monitored-battery -> /battery" "$(get u "$chg" monitored-battery)" "$bat"
+            check "$fg compatible" "$(get s "$fg" compatible)" qcom,pmi8998-fg
+            check "$fg status" "$(get s "$fg" status)" okay
+            check "$fg monitored-battery -> /battery" "$(get u "$fg" monitored-battery)" "$bat"
+            check "$fg power-supplies -> charger" "$(get u "$fg" power-supplies)" "$chg_ph"
+          } | tee -a firmware-check.txt
+          if grep -q MISSING firmware-check.txt; then echo "firmware or DTB check failed, see firmware-check.txt"; exit 1; fi
 
       - name: Collect artifacts
         run: |
