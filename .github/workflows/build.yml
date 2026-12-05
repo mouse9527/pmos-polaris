@@ -90,6 +90,12 @@ jobs:
         run: |
           pmbootstrap -y build --arch aarch64 --force "$KERNEL_PKG"
 
+      - name: Build firmware package
+        # firmware-xiaomi-polaris is only a runtime dependency of the device
+        # package, so build_pkgs_on_install would install the r0 binary package
+        run: |
+          pmbootstrap -y build --arch aarch64 "$FW_PKG"
+
       - name: Build image
         env:
           PMOS_PASSWORD: ${{ secrets.PMOS_PASSWORD }}
@@ -106,7 +112,7 @@ jobs:
           sudo grep -A1 -x "P:$KERNEL_PKG" "$root/lib/apk/db/installed" | grep -qx "V:.*-r$KERNEL_PKGREL"
           sudo cp "$root/boot/vmlinuz" vmlinuz && sudo chown "$(id -u)" vmlinuz
           # IKCONFIG is enabled; extract the embedded config from the kernel image
-          curl -fsSL -o extract-ikconfig https://raw.githubusercontent.com/torvalds/linux/v7.0/scripts/extract-ikconfig
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 10 -o extract-ikconfig https://raw.githubusercontent.com/torvalds/linux/v7.0/scripts/extract-ikconfig
           bash extract-ikconfig vmlinuz > kernel.config
           grep -E '^# Linux/arm64' kernel.config | tee -a build-info.txt
           for key in $(grep -oE '^CONFIG_[A-Z0-9_]+' kernel/cilium.config); do
