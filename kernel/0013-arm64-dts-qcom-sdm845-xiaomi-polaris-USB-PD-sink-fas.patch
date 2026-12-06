@@ -1,7 +1,7 @@
-From efa423e66e9c4438976397b88ddf18674323990a Mon Sep 17 00:00:00 2001
+From 61b6703e9cc29dce0317cb94077e7c333e1aaeac Mon Sep 17 00:00:00 2001
 From: Mouse <mouse@Mouses-MacBook-Pro.local>
 Date: Sun, 6 Dec 2026 22:07:56 +0800
-Subject: [PATCH 12/12] arm64: dts: qcom: sdm845-xiaomi-polaris: USB PD sink,
+Subject: [PATCH 13/13] arm64: dts: qcom: sdm845-xiaomi-polaris: USB PD sink,
  fast charge limit
 
 Enable the PMI8998 Type-C port (TCPM backend backported in this kernel)
@@ -21,11 +21,11 @@ qcom_smbx patch); stock firmware uses up to 3.3A for a new 3.4Ah cell.
 
 M-597 (mouse9527/k8s#507).
 ---
- .../boot/dts/qcom/sdm845-xiaomi-polaris.dts   | 50 +++++++++++++++++++
- 1 file changed, 50 insertions(+)
+ .../boot/dts/qcom/sdm845-xiaomi-polaris.dts   | 56 +++++++++++++++++++
+ 1 file changed, 56 insertions(+)
 
 diff --git a/arch/arm64/boot/dts/qcom/sdm845-xiaomi-polaris.dts b/arch/arm64/boot/dts/qcom/sdm845-xiaomi-polaris.dts
-index 6240f0f..a10080f 100644
+index 6240f0f..fbf982c 100644
 --- a/arch/arm64/boot/dts/qcom/sdm845-xiaomi-polaris.dts
 +++ b/arch/arm64/boot/dts/qcom/sdm845-xiaomi-polaris.dts
 @@ -13,6 +13,7 @@
@@ -52,13 +52,19 @@ index 6240f0f..a10080f 100644
  	status = "okay";
  };
  
-@@ -523,6 +533,46 @@
+@@ -523,6 +533,52 @@
  	status = "okay";
  };
  
 +&pmi8998_typec {
 +	/* Same rail as the USB HS PHY; downstream powers the PD PHY from L24 too */
 +	vdd-pdphy-supply = <&vreg_l24a_3p075>;
++
++	/*
++	 * TCPM's input current limit (PD contract, standby, Rp) goes to the
++	 * charger synchronously from the port driver.
++	 */
++	qcom,charger = <&pmi8998_charger>;
 +
 +	status = "okay";
 +

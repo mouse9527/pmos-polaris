@@ -1,7 +1,7 @@
 From acab33474505b190a029d20c46d5dc060dab267f Mon Sep 17 00:00:00 2001
 From: Mouse <mouse@Mouses-MacBook-Pro.local>
 Date: Sun, 6 Dec 2026 22:06:26 +0800
-Subject: [PATCH 09/12] power: supply: qcom_smbx: also use the Type-C Rp
+Subject: [PATCH 09/13] power: supply: qcom_smbx: also use the Type-C Rp
  current for the USB ICL
 
 The driver sets the USB input current limit from the BC1.2 (APSD)

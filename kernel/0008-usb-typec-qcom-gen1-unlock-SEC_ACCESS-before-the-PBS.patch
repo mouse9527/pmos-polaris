@@ -1,7 +1,7 @@
 From 4cd5ba9f44566bef70812ae2e1011f1a8071e591 Mon Sep 17 00:00:00 2001
 From: Mouse <mouse@Mouses-MacBook-Pro.local>
 Date: Sun, 6 Dec 2026 22:06:00 +0800
-Subject: [PATCH 08/12] usb: typec: qcom: gen1: unlock SEC_ACCESS before the
+Subject: [PATCH 08/13] usb: typec: qcom: gen1: unlock SEC_ACCESS before the
  PBS workaround write
 
 TM_IO_DTEST4_SEL is at offset 0xe9 of the PMI8998 MISC peripheral

@@ -182,6 +182,8 @@ jobs:
             # M-597: PMI8998 Type-C/PD port as a sink, 5V default caps, fast charge limit
             check "$typec compatible" "$(get s "$typec" compatible)" qcom,pmi8998-typec
             check "$typec status" "$(get s "$typec" status)" okay
+            # M-597: the port driver forwards TCPM's input current limit to this charger synchronously
+            check "$typec qcom,charger -> charger" "$(get u "$typec" qcom,charger)" "$chg_ph"
             check "$typec/connector power-role" "$(get s "$typec/connector" power-role)" sink
             check "$typec/connector data-role" "$(get s "$typec/connector" data-role)" device
             check "$typec/connector caps-0 sink-pdos" "$(get x "$typec/connector/capabilities/caps-0" sink-pdos)" 401912c
