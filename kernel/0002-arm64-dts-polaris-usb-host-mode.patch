@@ -1,0 +1,29 @@
+From: Mouse <mouse@Mouses-MacBook-Pro.local>
+Subject: [PATCH] arm64: dts: qcom: sdm845-xiaomi-polaris: put USB in host mode
+
+The polaris DT pins dwc3 to peripheral mode, so the phone cannot use a
+USB Ethernet adapter. Switch it to host mode: node4 runs on a self-powered
+USB-C dock with a wired NIC. This drops USB gadget networking
+(usb0 / 172.16.42.1).
+
+Piloted in M-560 by swapping the DTB in an existing boot.img; since M-577
+it is part of the kernel package, so the boot.img that boot-deploy writes
+on every kernel upgrade keeps host mode (without it, an upgrade flashes a
+peripheral-mode boot.img and the phone loses its network).
+
+PMI8998 has no OTG VBUS driver upstream, so the hub/NIC must be powered
+on its own. USB stays 2.0 only (USB3 phy removed in the DT).
+
+M-560, M-577 (mouse9527/k8s#425, mouse9527/k8s#481).
+---
+--- a/arch/arm64/boot/dts/qcom/sdm845-xiaomi-polaris.dts
++++ b/arch/arm64/boot/dts/qcom/sdm845-xiaomi-polaris.dts
+@@ -657,7 +657,7 @@
+ };
+ 
+ &usb_1_dwc3 {
+-	dr_mode = "peripheral";
++	dr_mode = "host";
+ 
+ 	/* Fastest mode for USB 2 */
+ 	maximum-speed = "high-speed";

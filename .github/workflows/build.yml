@@ -17,7 +17,12 @@ env:
   PMAPORTS_BRANCH: "v26.06"
   DEVICE: "xiaomi-polaris"
   KERNEL_PKG: "linux-postmarketos-qcom-sdm845"
-  KERNEL_PKGREL: "102"
+  KERNEL_PKGREL: "104"
+  # M-577: own kernel release (uname -r), so the r103 module tree can stay next to it
+  KERNEL_LOCALVERSION: "-sdm845-r104"
+  # M-577: kernel package dir in pmaports v26.06 must be the one r102/r103 were built from
+  # (commit 2b81e08d "upgrade kernel to 7.1rc1"); fail instead of silently building another kernel
+  KERNEL_PKG_TREE: "50b5594912684e477eafaab541bf9afc9accfd9e"
   FW_PKG: "firmware-xiaomi-polaris"
   FW_PKGREL: "100"
   PMOS_USER: "mouse"
@@ -49,7 +54,10 @@ jobs:
           git -C "$HOME/pmaports" fetch --depth 1 origin main:refs/remotes/origin/main
           git -C "$HOME/pmaports" show origin/main:channels.cfg | grep -A3 "^\[$PMAPORTS_BRANCH\]"
           git -C "$HOME/pmaports" log -1 --format='pmaports %H %cd' | tee build-info.txt
-          python3 -I scripts/patch-kernel.py "$HOME/pmaports/device/community/$KERNEL_PKG" kernel/cilium.config "$KERNEL_PKGREL"
+          tree=$(git -C "$HOME/pmaports" rev-parse "HEAD:device/community/$KERNEL_PKG")
+          echo "kernel package tree $tree" | tee -a build-info.txt
+          if [ "$tree" != "$KERNEL_PKG_TREE" ]; then echo "pmaports $KERNEL_PKG changed (want $KERNEL_PKG_TREE)"; exit 1; fi
+          python3 -I scripts/patch-kernel.py "$HOME/pmaports/device/community/$KERNEL_PKG" kernel/cilium.config "$KERNEL_PKGREL" "$KERNEL_LOCALVERSION"
           python3 -I scripts/patch-firmware.py "$HOME/pmaports/device/testing/$FW_PKG" "$FW_PKGREL"
           git -C "$HOME/pmaports" -c user.name=ci -c user.email=ci@localhost commit -qam "M-526: kernel options for Cilium, polaris DT charger/fg, firmware paths"
 
@@ -124,6 +132,12 @@ jobs:
             else echo "ok $key is not set"; fi
           done | tee -a kernel-options.txt
           # `! cmd` in the middle of a script does not trip `set -e`; fail explicitly
+          # M-577: kernel release with its own suffix, and its module tree in the image
+          release=$(sudo cat "$root/usr/share/kernel/postmarketos-qcom-sdm845/kernel.release")
+          want="7.1.0-rc1$KERNEL_LOCALVERSION"
+          if [ "$release" = "$want" ] && grep -qx "CONFIG_LOCALVERSION=\"$KERNEL_LOCALVERSION\"" kernel.config \
+             && sudo test -s "$root/usr/lib/modules/$release/modules.dep"; then echo "ok kernel.release $release"
+          else echo "MISSING kernel.release $release (want $want)"; fi | tee -a kernel-options.txt
           if grep -q MISSING kernel-options.txt; then echo "kernel options missing, see kernel-options.txt"; exit 1; fi
           # M-545: firmware package with the Xiaomi/polaris symlinks
           sudo grep -A1 -x "P:$FW_PKG" "$root/lib/apk/db/installed" | tee -a build-info.txt
@@ -157,6 +171,8 @@ jobs:
             check "$fg status" "$(get s "$fg" status)" okay
             check "$fg monitored-battery -> /battery" "$(get u "$fg" monitored-battery)" "$bat"
             check "$fg power-supplies -> charger" "$(get u "$fg" power-supplies)" "$chg_ph"
+            # M-577: dwc3 in host mode (0002), so boot-deploy keeps host mode on kernel upgrades
+            check "/soc@0/usb@a6f8800/usb@a600000 dr_mode" "$(get s /soc@0/usb@a6f8800/usb@a600000 dr_mode)" host
           } | tee -a firmware-check.txt
           if grep -q MISSING firmware-check.txt; then echo "firmware or DTB check failed, see firmware-check.txt"; exit 1; fi
 
@@ -165,7 +181,7 @@ jobs:
           mkdir -p out
           cp -L "/tmp/postmarketOS-export/boot.img" out/boot.img
           cp -L "/tmp/postmarketOS-export/$DEVICE.img" "out/$DEVICE.img"
-          cp kernel.config kernel-options.txt firmware-check.txt polaris.dts build-info.txt out/
+          cp kernel.config kernel-options.txt firmware-check.txt polaris.dts polaris.dtb build-info.txt out/
           echo "pmbootstrap $PMB_TAG, device $DEVICE, kernel $KERNEL_PKG r$KERNEL_PKGREL, $FW_PKG r$FW_PKGREL" >> out/build-info.txt
           find "$HOME/.local/var/pmbootstrap/packages" -name "$KERNEL_PKG-*-r$KERNEL_PKGREL.apk" -exec cp {} out/ \;
           (cd out && zip -6 -m "$DEVICE.img.zip" "$DEVICE.img")

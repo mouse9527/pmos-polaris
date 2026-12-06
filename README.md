@@ -13,14 +13,20 @@ The [build workflow](.github/workflows/build.yml) runs on GitHub Actions. Nothin
 - `openssh-server` is preinstalled. SSH access uses the public key in `keys/`.
 - The kernel is `linux-postmarketos-qcom-sdm845`, rebuilt with the options in [`kernel/cilium.config`](kernel/cilium.config). Those options are what Cilium 1.20 needs for this cluster's settings: vxlan tunnel, L7 proxy, and iptables masquerade.
   - `scripts/patch-kernel.py` merges the options in `prepare()` and runs `olddefconfig`. If any option is missing afterwards, the build fails.
-  - `pkgrel` is set in the workflow (`KERNEL_PKGREL`, currently `102`), so this local kernel wins over the r0 package in the binary repo.
+  - `pkgrel` is set in the workflow (`KERNEL_PKGREL`, currently `104`), so this local kernel wins over the r0 package in the binary repo.
+  - Since r104 (M-577) the kernel has its own release suffix (`KERNEL_LOCALVERSION`, `-sdm845-r104`, so `uname -r` is `7.1.0-rc1-sdm845-r104`). Its modules go to their own `/lib/modules/<release>` directory, so the previous module tree can be kept next to it and the previous boot.img still finds matching modules if it has to be flashed back (`DEBUG_INFO_BTF_MODULES` makes a kernel reject modules from another build, and the USB NIC driver `r8152` is a module).
+  - The workflow checks that the kernel package directory in pmaports is still the one r102/r103 were built from (`KERNEL_PKG_TREE`), so a pmaports update cannot silently change the kernel.
   - Every `kernel/*.patch` is added to the kernel package. `0001-arm64-dts-polaris-enable-charger-and-fuel-gauge.patch` enables the PMI8998 charger and fuel gauge in the polaris device tree (same as beryllium), so the battery shows up in `/sys/class/power_supply`.
+    - `0002-arm64-dts-polaris-usb-host-mode.patch` sets dwc3 `dr_mode = "host"` so the phone can use the self-powered USB-C dock and its wired NIC (piloted in M-560, part of the package since M-577). It drops USB gadget networking. It has to be in the kernel package: `deviceinfo_flash_kernel_on_update="true"` makes boot-deploy build and flash a new boot.img on every kernel upgrade, from the DTB in the package.
+    - `0003-drm-panel-nt35596s-set-prepare_prev_first.patch` makes the JDI panel driver power up the DSI host before it sends its init commands; without it the screen stays black (M-559).
+- `scripts/check-bootimg.py` (M-577) is a read-only check to run on the phone before rebooting into a new kernel: `python3 -I - /dev/disk/by-partlabel/boot /boot/dtbs/qcom/sdm845-xiaomi-polaris.dtb < check-bootimg.py`. It checks the boot image header and id, `dr_mode = host` in the appended DTB, node4's root/boot UUIDs in the cmdline, and that the DTB matches the packaged one. It prints the image sha256.
 - `scripts/patch-firmware.py` adds `Xiaomi/polaris -> polaris` symlinks to `firmware-xiaomi-polaris` (pkgrel `100`). The kernel 7.x device tree asks for `qcom/sdm845/Xiaomi/polaris/*` and `qca/Xiaomi/polaris/*`, but the v26.06 package installs into `.../polaris/`.
-- After the image is built, the workflow extracts the config embedded in the kernel (IKCONFIG). It checks every option again and records the results in `kernel-options.txt`. It also checks the firmware paths and the charger and fuel gauge nodes in the compiled DTB, and records the results in `firmware-check.txt`.
+- After the image is built, the workflow extracts the config embedded in the kernel (IKCONFIG). It checks every option again and records the results in `kernel-options.txt`. It also checks the kernel release, the firmware paths, and the charger, fuel gauge and USB `dr_mode` nodes in the compiled DTB, and records the results in `firmware-check.txt`.
 - Each run publishes a GitHub release `build-<run>` with these files:
   - `boot.img`
   - `xiaomi-polaris.img.zst` (sparse rootfs for the `userdata` partition)
-  - `kernel.config`, `kernel-options.txt`, `firmware-check.txt`, `polaris.dts` (decompiled DTB), `build-info.txt`
+  - `linux-postmarketos-qcom-sdm845-<ver>-r<pkgrel>.apk` (kernel + modules + DTBs, for `apk add --allow-untrusted` on an installed phone)
+  - `kernel.config`, `kernel-options.txt`, `firmware-check.txt`, `polaris.dtb` and `polaris.dts` (decompiled), `build-info.txt`
   - `SHA256SUMS`
 
 The user password comes from the `PMOS_PASSWORD` repository secret.
