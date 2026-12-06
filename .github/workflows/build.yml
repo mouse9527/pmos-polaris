@@ -205,6 +205,17 @@ jobs:
           echo "pmbootstrap $PMB_TAG, device $DEVICE, kernel $KERNEL_PKG r$KERNEL_PKGREL, $FW_PKG r$FW_PKGREL" >> out/build-info.txt
           find "$HOME/.local/var/pmbootstrap/packages" -name "$KERNEL_PKG-*-r$KERNEL_PKGREL.apk" -exec cp {} out/ \;
           (cd out && zip -6 -m "$DEVICE.img.zip" "$DEVICE.img")
+          # M-597: compiler diagnostics for the files the kernel patches touch, from pmbootstrap's log.
+          # The CC lines show the log really contains the compiler output for them.
+          log="$HOME/.local/var/pmbootstrap/log.txt"
+          {
+            echo "# compiled (CC lines):"
+            cc=$(grep -E 'CC \[M\] +drivers/(power/supply/qcom_smbx|usb/typec/tcpm/qcom/qcom_pmic_typec[a-z0-9_]*)\.o|DTC +arch/arm64/boot/dts/qcom/sdm845-xiaomi-polaris\.dtb' "$log" | sed 's/^.*\(CC\|DTC\) /\1 /' | sort -u)
+            echo "${cc:-none found}"
+            echo "# warnings/errors (qcom_pmic_typec|qcom_smbx|polaris|pmi8998):"
+            grep -nE 'qcom_pmic_typec|qcom_smbx|polaris|pmi8998' "$log" | grep -iE 'warn|error' || echo "none"
+          } > out/compile-warnings.txt
+          cat out/compile-warnings.txt
           (cd out && sha256sum * > SHA256SUMS && cat SHA256SUMS)
           ls -la out
 
@@ -221,5 +232,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           tag="build-${GITHUB_RUN_NUMBER}"
-          gh release create "$tag" out/* --title "$tag ($(git rev-parse --short HEAD))" \
+          gh release create "$tag" out/* --target "$(git rev-parse HEAD)" --title "$tag ($(git rev-parse --short HEAD))" \
             --notes "pmOS $PMAPORTS_BRANCH $DEVICE, systemd, console UI, kernel r$KERNEL_PKGREL with kernel/cilium.config. Rootfs image is zipped (Windows Expand-Archive works); the kernel .apk is for in-place upgrades (apk add --allow-untrusted). Commit $(git rev-parse HEAD)."

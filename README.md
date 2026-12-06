@@ -23,11 +23,12 @@ The [build workflow](.github/workflows/build.yml) runs on GitHub Actions. Nothin
 - `scripts/check-bootimg.py` (M-577) is a read-only check to run on the phone before rebooting into a new kernel: `python3 -I - /dev/disk/by-partlabel/boot /boot/dtbs/qcom/sdm845-xiaomi-polaris.dtb < check-bootimg.py`. It checks the boot image header and id, `dr_mode = host` in the appended DTB, node4's root/boot UUIDs in the cmdline, and that the DTB matches the packaged one. It prints the image sha256.
 - `scripts/patch-firmware.py` adds `Xiaomi/polaris -> polaris` symlinks to `firmware-xiaomi-polaris` (pkgrel `100`). The kernel 7.x device tree asks for `qcom/sdm845/Xiaomi/polaris/*` and `qca/Xiaomi/polaris/*`, but the v26.06 package installs into `.../polaris/`.
 - After the image is built, the workflow extracts the config embedded in the kernel (IKCONFIG). It checks every option again and records the results in `kernel-options.txt`. It also checks the kernel release, the firmware paths, and the charger, fuel gauge and USB `dr_mode` nodes in the compiled DTB (since r105 also: no `usb-role-switch`, the Type-C node, its `qcom,charger` link, its sink PDOs, the fast charge limit, and the `qcom,pmi8998-typec` module alias), and records the results in `firmware-check.txt`.
-- Each run publishes a GitHub release `build-<run>` with these files:
+- Each run publishes a GitHub release `build-<run>`, tagged on the commit that was built, with these files:
   - `boot.img`
   - `xiaomi-polaris.img.zst` (sparse rootfs for the `userdata` partition)
   - `linux-postmarketos-qcom-sdm845-<ver>-r<pkgrel>.apk` (kernel + modules + DTBs, for `apk add --allow-untrusted` on an installed phone)
   - `kernel.config`, `kernel-options.txt`, `firmware-check.txt`, `polaris.dtb` and `polaris.dts` (decompiled), `build-info.txt`
+  - `compile-warnings.txt` (since r105): the compile lines and any compiler warnings/errors for `qcom_smbx`, `qcom_pmic_typec*` and the polaris DTB, taken from pmbootstrap's log
   - `SHA256SUMS`
 
 The user password comes from the `PMOS_PASSWORD` repository secret.
