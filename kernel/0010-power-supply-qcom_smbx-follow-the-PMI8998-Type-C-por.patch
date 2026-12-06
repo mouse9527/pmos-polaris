@@ -1,0 +1,445 @@
+From 82312e27b5408b4669d3b2fb3461433bc98c0e1e Mon Sep 17 00:00:00 2001
+From: Mouse <mouse@Mouses-MacBook-Pro.local>
+Date: Mon, 7 Dec 2026 00:15:26 +0800
+Subject: [PATCH 10/12] power: supply: qcom_smbx: follow the PMI8998 Type-C
+ port (TCPM) for the USB ICL
+
+With the qcom,pmi8998-typec (or pm660) port driver bound, the charger
+must not draw more than the Type-C/PD source allows. TCPM already
+tracks that in its power supply (current_limit): the PD contract after
+PS_RDY, the standby current before a voltage transition, 0 on hard
+reset/detach, and for non-PD sources the Rp current, updated when Rp
+changes while VBUS stays present. The charger only looked at it on
+plug-in and probe (and through Rp registers, which a PD 3.0 source
+flips for collision avoidance once a contract exists).
+
+- Register a power supply notifier and re-evaluate the ICL whenever the
+  TCPM supply of our port changes (matched by its of_node, which TCPM
+  sets to the port node). Also re-evaluate once at probe, for a state
+  that settled before the notifier existed.
+- ICL with TCPM present: 500mA when TCPM is not sinking or cannot be
+  read; the BC1.2 result when TCPM knows no current (default Rp);
+  max(Rp current, BC1.2) for a non-PD Type-C source; exactly the PD
+  contract / standby current for PD.
+- Writes to current_max from userspace are capped to that value while
+  TCPM is present, so an older userspace script cannot raise the ICL
+  above the contract.
+- Without a TCPM supply (driver not loaded, blacklisted, probe failed)
+  nothing changes against the previous patch: max(BC1.2, Rp registers).
+- The BC1.2 result is forgotten (back to 500mA) when USB goes offline,
+  so a new attach never starts from the previous charger's value.
+- TYPE_C_INTRPT_ENB_SOFTWARE_CTRL: skip the init write only if the
+  Type-C platform device is already bound when the charger probes. The
+  check and the register init run with that device locked (the driver
+  core holds the same lock across probe), so the port driver cannot be
+  half way through probe or bind in between. If it binds later it
+  programs the role itself; if it never binds (blacklisted, probe
+  failure), the previous initialisation stays. The DT node being
+  enabled alone no longer changes the charger.
+
+M-597 (mouse9527/k8s#507), review finding 1 and 2 on pmos-polaris#4.
+---
+ drivers/power/supply/qcom_smbx.c | 307 +++++++++++++++++++++++++++++--
+ 1 file changed, 287 insertions(+), 20 deletions(-)
+
+diff --git a/drivers/power/supply/qcom_smbx.c b/drivers/power/supply/qcom_smbx.c
+index 3988836..8d93567 100644
+--- a/drivers/power/supply/qcom_smbx.c
++++ b/drivers/power/supply/qcom_smbx.c
+@@ -18,6 +18,7 @@
+ #include <linux/platform_device.h>
+ #include <linux/pm_wakeirq.h>
+ #include <linux/of.h>
++#include <linux/of_platform.h>
+ #include <linux/power_supply.h>
+ #include <linux/regmap.h>
+ #include <linux/types.h>
+@@ -261,6 +262,21 @@ struct smb_chip {
+ 	struct iio_channel *usb_in_v_chan;
+ 
+ 	struct power_supply *chg_psy;
++
++	/*
++	 * USB input current limit (ICL) bookkeeping. With the PMI8998 Type-C
++	 * port driver (TCPM) bound, the ICL follows what TCPM reports as the
++	 * allowed current (PD contract, standby during transitions, Rp of a
++	 * non-PD source) and userspace writes are capped to it.
++	 */
++	struct device_node *typec_np;
++	bool typec_bound_at_probe;
++	struct notifier_block psy_nb;
++	struct work_struct icl_work;
++	struct mutex icl_lock;		/* serializes ICL updates and writes */
++	unsigned int bc12_ua;		/* current from the last APSD result */
++	unsigned int icl_ua;		/* last value programmed by the driver */
++	unsigned int icl_cap_ua;	/* 0 = no cap, else max ICL from TCPM */
+ };
+ 
+ struct smb_match_data {
+@@ -486,9 +502,150 @@ static int smb2_typec_rp_current(struct smb_chip *chip, unsigned int *ua)
+ 	return 0;
+ }
+ 
++struct smb_tcpm_state {
++	const struct device_node *np;
++	bool found;
++	int rc;
++	int online;
++	int usb_type;
++	int current_max;
++};
++
++/* power_supply_for_each_psy() callback: read the TCPM supply of our port */
++static int smb_tcpm_psy_read(struct power_supply *psy, void *data)
++{
++	struct smb_tcpm_state *st = data;
++	union power_supply_propval val;
++
++	if (!st->np || psy->dev.of_node != st->np)
++		return 0;
++
++	st->found = true;
++	st->rc = power_supply_get_property(psy, POWER_SUPPLY_PROP_ONLINE, &val);
++	if (st->rc)
++		return 1;
++	st->online = val.intval;
++
++	st->rc = power_supply_get_property(psy, POWER_SUPPLY_PROP_USB_TYPE, &val);
++	if (st->rc)
++		return 1;
++	st->usb_type = val.intval;
++
++	st->rc = power_supply_get_property(psy, POWER_SUPPLY_PROP_CURRENT_MAX, &val);
++	if (st->rc)
++		return 1;
++	st->current_max = val.intval;
++
++	return 1;
++}
++
++/*
++ * Program the USB input current limit.
++ *
++ * Without a bound Type-C port driver: max(BC1.2, Type-C Rp), as before.
++ *
++ * With TCPM (its power supply carries the port's of_node), follow what
++ * TCPM says the source allows, and remember it as a cap for userspace
++ * writes to current_max:
++ *  - not sinking / read error: 500mA (USB default)
++ *  - sinking, no current known (default Rp): the BC1.2 result
++ *  - non-PD Type-C source: max(Rp current, BC1.2); TCPM tracks Rp changes
++ *  - PD: the contract current, including the standby current TCPM sets
++ *    before a voltage transition and the reset to 0 on hard reset/detach
++ */
++static void smb_update_icl(struct smb_chip *chip)
++{
++	struct smb_tcpm_state st = { .np = chip->typec_np };
++	unsigned int icl, cap = 0, rp_ua = 0;
++	const char *why;
++	int rc;
++
++	mutex_lock(&chip->icl_lock);
++
++	if (chip->typec_np)
++		power_supply_for_each_psy(&st, smb_tcpm_psy_read);
++
++	if (!st.found) {
++		icl = chip->bc12_ua;
++		why = "BC1.2/Type-C Rp";
++		rc = smb2_typec_rp_current(chip, &rp_ua);
++		if (rc < 0)
++			dev_warn(chip->dev, "Couldn't read Type-C Rp status: %d\n", rc);
++		else if (rp_ua > icl)
++			icl = rp_ua;
++	} else if (st.rc) {
++		icl = cap = SDP_CURRENT_UA;
++		why = "TCPM read error";
++	} else if (!st.online) {
++		icl = cap = SDP_CURRENT_UA;
++		why = "TCPM not sinking";
++	} else if (st.current_max <= 0) {
++		icl = cap = chip->bc12_ua;
++		why = "TCPM default current, BC1.2";
++	} else if (st.usb_type == POWER_SUPPLY_USB_TYPE_C) {
++		icl = cap = max_t(unsigned int, chip->bc12_ua, st.current_max);
++		why = "TCPM Type-C Rp";
++	} else {
++		icl = cap = st.current_max;
++		why = "TCPM PD contract";
++	}
++
++	chip->icl_cap_ua = cap;
++	if (icl != chip->icl_ua)
++		dev_info(chip->dev, "USB input current limit %u uA (%s; BC1.2 %u uA)\n",
++			 icl, why, chip->bc12_ua);
++	chip->icl_ua = icl;
++
++	rc = smb_set_current_limit(chip, icl);
++	if (rc < 0)
++		dev_err(chip->dev, "Couldn't set USB input current limit: %d\n", rc);
++
++	mutex_unlock(&chip->icl_lock);
++
++	power_supply_changed(chip->chg_psy);
++}
++
++static void smb_icl_work(struct work_struct *work)
++{
++	struct smb_chip *chip = container_of(work, struct smb_chip, icl_work);
++
++	smb_update_icl(chip);
++}
++
++static int smb_psy_notifier(struct notifier_block *nb, unsigned long event,
++			    void *data)
++{
++	struct smb_chip *chip = container_of(nb, struct smb_chip, psy_nb);
++	struct power_supply *psy = data;
++
++	if (event == PSY_EVENT_PROP_CHANGED && chip->typec_np &&
++	    psy->dev.of_node == chip->typec_np)
++		schedule_work(&chip->icl_work);
++
++	return NOTIFY_OK;
++}
++
++/* Userspace writes to current_max: capped while TCPM limits the input */
++static int smb_set_user_current_limit(struct smb_chip *chip, unsigned int val)
++{
++	int rc;
++
++	mutex_lock(&chip->icl_lock);
++	if (chip->icl_cap_ua && val > chip->icl_cap_ua) {
++		dev_warn_ratelimited(chip->dev,
++				     "USB input current limit %u uA capped to %u uA (Type-C/PD)\n",
++				     val, chip->icl_cap_ua);
++		val = chip->icl_cap_ua;
++	}
++	rc = smb_set_current_limit(chip, val);
++	mutex_unlock(&chip->icl_lock);
++
++	return rc;
++}
++
+ static void smb_status_change_work(struct work_struct *work)
+ {
+-	unsigned int charger_type, current_ua, rp_ua;
++	unsigned int charger_type, current_ua;
+ 	int usb_online = 0;
+ 	int count, rc;
+ 	struct smb_chip *chip;
+@@ -496,8 +653,13 @@ static void smb_status_change_work(struct work_struct *work)
+ 	chip = container_of(work, struct smb_chip, status_change_work.work);
+ 
+ 	smb_get_prop_usb_online(chip, &usb_online);
+-	if (!usb_online)
++	if (!usb_online) {
++		/* forget the last APSD result until the next one */
++		mutex_lock(&chip->icl_lock);
++		chip->bc12_ua = SDP_CURRENT_UA;
++		mutex_unlock(&chip->icl_lock);
+ 		return;
++	}
+ 
+ 	for (count = 0; count < 3; count++) {
+ 		dev_dbg(chip->dev, "get charger type retry %d\n", count);
+@@ -535,23 +697,15 @@ static void smb_status_change_work(struct work_struct *work)
+ 	}
+ 
+ 	/*
+-	 * Use the larger of the BC1.2 result and the Type-C Rp advertisement,
+-	 * like the downstream SMB2 driver does. AICL still backs off if the
+-	 * source cannot actually deliver it. This runs on plug-in (usb-plugin
+-	 * interrupt) and at probe; the aggregate Type-C change interrupt is
+-	 * not used here, it belongs to the Type-C port driver when enabled.
++	 * Combine the BC1.2 result with the Type-C state (Rp registers, or
++	 * TCPM when it is bound), see smb_update_icl(). This runs on plug-in
++	 * (usb-plugin interrupt) and at probe; TCPM changes arrive through
++	 * the power supply notifier.
+ 	 */
+-	rc = smb2_typec_rp_current(chip, &rp_ua);
+-	if (rc < 0)
+-		dev_warn(chip->dev, "Couldn't read Type-C Rp status: %d\n", rc);
+-	else if (rp_ua > current_ua)
+-		current_ua = rp_ua;
+-
+-	dev_info(chip->dev, "USB input current limit %u uA (charger type %u, Type-C Rp %u uA)\n",
+-		 current_ua, charger_type, rc < 0 ? 0 : rp_ua);
+-
+-	smb_set_current_limit(chip, current_ua);
+-	power_supply_changed(chip->chg_psy);
++	mutex_lock(&chip->icl_lock);
++	chip->bc12_ua = current_ua;
++	mutex_unlock(&chip->icl_lock);
++	smb_update_icl(chip);
+ }
+ 
+ static int smb_get_iio_chan(struct smb_chip *chip, struct iio_channel *chan,
+@@ -710,7 +864,7 @@ static int smb_set_property(struct power_supply *psy,
+ 		return regmap_update_bits(chip->regmap, chip->base + USBIN_CMD_IL,
+ 					  USBIN_SUSPEND_BIT, !val->intval);
+ 	case POWER_SUPPLY_PROP_CURRENT_MAX:
+-		return smb_set_current_limit(chip, val->intval);
++		return smb_set_user_current_limit(chip, val->intval);
+ 	default:
+ 		dev_err(chip->dev, "No setter for property: %d\n", psp);
+ 		return -EINVAL;
+@@ -1003,6 +1157,17 @@ static int smb_init_hw(struct smb_chip *chip, const struct smb_init_register *in
+ 	int rc, i;
+ 
+ 	for (i = 0; i < len; i++) {
++		/*
++		 * The FIXME above the TYPE_C_INTRPT_ENB_SOFTWARE_CTRL entry:
++		 * if the Type-C port driver is already bound it owns the power
++		 * role and VCONN bits. If it binds later it programs them
++		 * itself, and if it never binds (module blacklisted, probe
++		 * failure) this keeps the previous initialisation.
++		 */
++		if (chip->typec_bound_at_probe &&
++		    init_seq[i].addr == TYPE_C_INTRPT_ENB_SOFTWARE_CTRL)
++			continue;
++
+ 		dev_dbg(chip->dev, "%d: Writing 0x%02x to 0x%02x\n", i,
+ 			init_seq[i].val, init_seq[i].addr);
+ 		rc = regmap_update_bits(chip->regmap,
+@@ -1040,6 +1205,82 @@ static int smb_init_irq(struct smb_chip *chip, int *irq, const char *name,
+ 	return 0;
+ }
+ 
++static void smb_put_typec_np(void *data)
++{
++	of_node_put(data);
++}
++
++/*
++ * SMB2 only: locate the PMI8998/PM660 Type-C port node. Its TCPM power
++ * supply carries this of_node.
++ */
++static int smb_find_typec_port(struct smb_chip *chip)
++{
++	struct device_node *parent = chip->dev->parent->of_node;
++	struct device_node *np;
++
++	if (chip->gen != SMB2)
++		return 0;
++
++	np = of_get_compatible_child(parent, "qcom,pmi8998-typec");
++	if (!np)
++		np = of_get_compatible_child(parent, "qcom,pm660-typec");
++	if (!np)
++		return 0;
++	if (!of_device_is_available(np)) {
++		of_node_put(np);
++		return 0;
++	}
++
++	chip->typec_np = np;
++	if (devm_add_action_or_reset(chip->dev, smb_put_typec_np, np)) {
++		chip->typec_np = NULL;
++		return -ENOMEM;
++	}
++
++	return 0;
++}
++
++/*
++ * Run the register init with the Type-C platform device locked. The
++ * driver core holds the same lock across probe, so the port driver can
++ * neither be half way through its probe nor bind between the "bound?"
++ * check and the TYPE_C_INTRPT_ENB_SOFTWARE_CTRL write.
++ */
++static int smb_init_hw_typec_locked(struct smb_chip *chip,
++				    const struct smb_match_data *md)
++{
++	struct platform_device *tpdev = NULL;
++	int rc;
++
++	if (chip->typec_np)
++		tpdev = of_find_device_by_node(chip->typec_np);
++	if (tpdev) {
++		device_lock(&tpdev->dev);
++		chip->typec_bound_at_probe = device_is_bound(&tpdev->dev);
++	}
++	if (chip->typec_np)
++		dev_info(chip->dev, "Type-C port %pOF, driver %s\n",
++			 chip->typec_np,
++			 chip->typec_bound_at_probe ? "bound" : "not bound");
++
++	rc = smb_init_hw(chip, md->init_seq, md->init_seq_len);
++
++	if (tpdev) {
++		device_unlock(&tpdev->dev);
++		put_device(&tpdev->dev);
++	}
++
++	return rc;
++}
++
++static void smb_unregister_psy_notifier(void *data)
++{
++	struct smb_chip *chip = data;
++
++	power_supply_unreg_notifier(&chip->psy_nb);
++}
++
+ static int smb_probe(struct platform_device *pdev)
+ {
+ 	struct power_supply_config supply_config = {};
+@@ -1054,6 +1295,9 @@ static int smb_probe(struct platform_device *pdev)
+ 
+ 	chip->dev = &pdev->dev;
+ 	chip->name = pdev->name;
++	/* before the power supply exists: current_max writes take icl_lock */
++	mutex_init(&chip->icl_lock);
++	chip->bc12_ua = SDP_CURRENT_UA;
+ 
+ 	chip->regmap = dev_get_regmap(pdev->dev.parent, NULL);
+ 	if (!chip->regmap)
+@@ -1080,9 +1324,13 @@ static int smb_probe(struct platform_device *pdev)
+ 
+ 	chip->gen = match_data->gen;
+ 
++	rc = smb_find_typec_port(chip);
++	if (rc < 0)
++		return rc;
++
+ 	dev_info(chip->dev, "Generation %s\n", chip->gen == SMB2 ? "SMB2" : "SMB5");
+ 
+-	rc = smb_init_hw(chip, match_data->init_seq, match_data->init_seq_len);
++	rc = smb_init_hw_typec_locked(chip, match_data);
+ 	if (rc < 0)
+ 		return rc;
+ 
+@@ -1118,6 +1366,22 @@ static int smb_probe(struct platform_device *pdev)
+ 		return dev_err_probe(chip->dev, rc,
+ 				     "Failed to init status change work\n");
+ 
++	rc = devm_work_autocancel(chip->dev, &chip->icl_work, smb_icl_work);
++	if (rc)
++		return dev_err_probe(chip->dev, rc, "Failed to init ICL work\n");
++
++	if (chip->typec_np) {
++		chip->psy_nb.notifier_call = smb_psy_notifier;
++		rc = power_supply_reg_notifier(&chip->psy_nb);
++		if (rc)
++			return dev_err_probe(chip->dev, rc,
++					     "Failed to register power supply notifier\n");
++		rc = devm_add_action_or_reset(chip->dev,
++					      smb_unregister_psy_notifier, chip);
++		if (rc)
++			return rc;
++	}
++
+ 	rc = (chip->batt_info->voltage_max_design_uv - 3487500) / 7500 + 1;
+ 	rc = regmap_update_bits(chip->regmap, chip->base + FLOAT_VOLTAGE_CFG,
+ 				FLOAT_VOLTAGE_SETTING_MASK, rc);
+@@ -1171,6 +1435,9 @@ static int smb_probe(struct platform_device *pdev)
+ 
+ 	/* Initialise charger state */
+ 	schedule_delayed_work(&chip->status_change_work, 0);
++	/* Pick up a TCPM state that settled before the notifier existed */
++	if (chip->typec_np)
++		schedule_work(&chip->icl_work);
+ 
+ 	return 0;
+ }
