@@ -1,0 +1,135 @@
+From acab33474505b190a029d20c46d5dc060dab267f Mon Sep 17 00:00:00 2001
+From: Mouse <mouse@Mouses-MacBook-Pro.local>
+Date: Sun, 6 Dec 2026 22:06:26 +0800
+Subject: [PATCH 09/12] power: supply: qcom_smbx: also use the Type-C Rp
+ current for the USB ICL
+
+The driver sets the USB input current limit from the BC1.2 (APSD)
+result only: 500mA for SDP, 1.5A for CDP/DCP. A self-powered USB-C
+dock that advertises 1.5A or 3A with its Rp, but whose hub looks like
+an SDP on D+/D-, therefore only gets 500mA. On node4 (MIX 2S) the dock
+advertises 1.5A (TYPE_C_STATUS_1 = 0x40) and APSD reports SDP.
+
+On SMB2 (PMI8998/PM660) read TYPE_C_STATUS_4/_1 from the USBIN
+peripheral and use max(BC1.2 current, Rp current) when we are the
+attached sink, like the downstream SMB2 driver. AICL keeps protecting
+against sources that cannot deliver it.
+
+This replaces the debugfs register reading in node4's userspace
+charge-limit (M-593) with an in-kernel decision on plug-in.
+
+No new interrupt: the aggregate Type-C change interrupt (USBIN irq 7)
+is requested by the Type-C port driver when that is enabled, and it
+uses IRQF_NO_AUTOEN, which cannot be combined with IRQF_SHARED. Plug-in
+events (usb-plugin) cover a new source being connected.
+
+M-597 (mouse9527/k8s#507), from the M-593 kernel plan.
+---
+ drivers/power/supply/qcom_smbx.c | 71 +++++++++++++++++++++++++++++++-
+ 1 file changed, 70 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/power/supply/qcom_smbx.c b/drivers/power/supply/qcom_smbx.c
+index 9386adf..3988836 100644
+--- a/drivers/power/supply/qcom_smbx.c
++++ b/drivers/power/supply/qcom_smbx.c
+@@ -94,6 +94,16 @@ enum smb_generation {
+ #define USBIN_CMD_IL					0x340
+ #define USBIN_SUSPEND_BIT				BIT(0)
+ 
++/* PMI8998 (SMB2) only: Type-C status lives in the USBIN peripheral */
++#define SMB2_TYPE_C_STATUS_1				0x30B
++#define SMB2_UFP_TYPEC_RDSTD_BIT			BIT(7)
++#define SMB2_UFP_TYPEC_RD1P5_BIT			BIT(6)
++#define SMB2_UFP_TYPEC_RD3P0_BIT			BIT(5)
++
++#define SMB2_TYPE_C_STATUS_4				0x30E
++#define SMB2_UFP_DFP_MODE_STATUS_BIT			BIT(7)
++#define SMB2_CC_ATTACHED_BIT				BIT(0)
++
+ #define CMD_APSD					0x341
+ #define APSD_RERUN_BIT					BIT(0)
+ 
+@@ -196,6 +206,9 @@ enum smb_generation {
+ #define CDP_CURRENT_UA					1500000
+ #define DCP_CURRENT_UA					1500000
+ #define CURRENT_MAX_UA					DCP_CURRENT_UA
++#define TYPEC_RP_DEF_UA					500000
++#define TYPEC_RP_1P5_UA					1500000
++#define TYPEC_RP_3P0_UA					3000000
+ 
+ /* pmi8998 registers represent current in increments of 1/40th of an amp */
+ #define CURRENT_SCALE_FACTOR				25000
+@@ -433,9 +446,49 @@ static int smb_set_current_limit(struct smb_chip *chip, unsigned int val)
+ 			    val_raw);
+ }
+ 
++/*
++ * Current the Type-C source advertises with its Rp, when we are the sink.
++ * Returns 0 when there is nothing to use (not attached, we are the source,
++ * no Rp decoded, or not an SMB2 PMIC), or -errno on read errors.
++ *
++ * Only SMB2 (PMI8998/PM660) is handled: there the Type-C status registers
++ * are part of the USBIN peripheral. The mainline driver only looks at the
++ * BC1.2 (APSD) result, so a Type-C dock that advertises 1.5A or 3A with
++ * its Rp but looks like an SDP on D+/D- was limited to 500mA.
++ */
++static int smb2_typec_rp_current(struct smb_chip *chip, unsigned int *ua)
++{
++	unsigned int stat1, stat4;
++	int rc;
++
++	*ua = 0;
++	if (chip->gen != SMB2)
++		return 0;
++
++	rc = regmap_read(chip->regmap, chip->base + SMB2_TYPE_C_STATUS_4, &stat4);
++	if (rc < 0)
++		return rc;
++	if (!(stat4 & SMB2_CC_ATTACHED_BIT) ||
++	    (stat4 & SMB2_UFP_DFP_MODE_STATUS_BIT))
++		return 0;
++
++	rc = regmap_read(chip->regmap, chip->base + SMB2_TYPE_C_STATUS_1, &stat1);
++	if (rc < 0)
++		return rc;
++
++	if (stat1 & SMB2_UFP_TYPEC_RD3P0_BIT)
++		*ua = TYPEC_RP_3P0_UA;
++	else if (stat1 & SMB2_UFP_TYPEC_RD1P5_BIT)
++		*ua = TYPEC_RP_1P5_UA;
++	else if (stat1 & SMB2_UFP_TYPEC_RDSTD_BIT)
++		*ua = TYPEC_RP_DEF_UA;
++
++	return 0;
++}
++
+ static void smb_status_change_work(struct work_struct *work)
+ {
+-	unsigned int charger_type, current_ua;
++	unsigned int charger_type, current_ua, rp_ua;
+ 	int usb_online = 0;
+ 	int count, rc;
+ 	struct smb_chip *chip;
+@@ -481,6 +534,22 @@ static void smb_status_change_work(struct work_struct *work)
+ 		break;
+ 	}
+ 
++	/*
++	 * Use the larger of the BC1.2 result and the Type-C Rp advertisement,
++	 * like the downstream SMB2 driver does. AICL still backs off if the
++	 * source cannot actually deliver it. This runs on plug-in (usb-plugin
++	 * interrupt) and at probe; the aggregate Type-C change interrupt is
++	 * not used here, it belongs to the Type-C port driver when enabled.
++	 */
++	rc = smb2_typec_rp_current(chip, &rp_ua);
++	if (rc < 0)
++		dev_warn(chip->dev, "Couldn't read Type-C Rp status: %d\n", rc);
++	else if (rp_ua > current_ua)
++		current_ua = rp_ua;
++
++	dev_info(chip->dev, "USB input current limit %u uA (charger type %u, Type-C Rp %u uA)\n",
++		 current_ua, charger_type, rc < 0 ? 0 : rp_ua);
++
+ 	smb_set_current_limit(chip, current_ua);
+ 	power_supply_changed(chip->chg_psy);
+ }
