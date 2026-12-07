@@ -105,11 +105,13 @@ jobs:
           pmbootstrap -y build --arch aarch64 "$FW_PKG"
 
       - name: Build image
-        env:
-          PMOS_PASSWORD: ${{ secrets.PMOS_PASSWORD }}
+        # M-613: no repository secret. The image is only built to be checked, never published,
+        # so CI uses a random throwaway password. A local build for flashing sets PMOS_IMAGE_PASSWORD.
+        # (Older versions of this workflow need the PMOS_PASSWORD secret and stop here without it.)
         run: |
-          test -n "$PMOS_PASSWORD"
-          pmbootstrap -y install --password "$PMOS_PASSWORD"
+          pw="${PMOS_IMAGE_PASSWORD:-}"
+          if [ -z "$pw" ]; then pw=$(od -An -N24 -tx1 /dev/urandom | tr -d ' \n'); test ${#pw} -eq 48; echo "::add-mask::$pw"; echo "random image password (image is not published)"; fi
+          pmbootstrap -y install --password "$pw"
           pmbootstrap -y export
           ls -laL /tmp/postmarketOS-export/
 

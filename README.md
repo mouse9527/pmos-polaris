@@ -28,7 +28,7 @@ The [build workflow](.github/workflows/build.yml) runs on GitHub Actions. Nothin
   - `SHA256SUMS`
 - The rootfs image (`xiaomi-polaris.img`) and `boot.img` are built and checked on every run but **not published** (M-613): the rootfs contains the user's password hash, and both contain proprietary Xiaomi/Qualcomm firmware. Their sha256 is recorded as `unpublished ...` lines in `build-info.txt`. The workflow refuses to publish if any `*.img*` file ends up in the release directory. For a fresh flash, build the image locally with the same workflow steps.
 
-The user password comes from the `PMOS_PASSWORD` repository secret.
+The workflow uses no repository secret (M-613). Since the image is never published, CI sets a random throwaway user password (masked in the log). A local build meant for flashing sets the password through the `PMOS_IMAGE_PASSWORD` environment variable. Older versions of the workflow read a `PMOS_PASSWORD` repository secret and stop before building the image when it is absent. That secret must not exist while the repository is public; without it, old commits and re-runs of old runs cannot publish an image.
 
 ## Flashing (pilot steps 1–3, see M-526)
 
