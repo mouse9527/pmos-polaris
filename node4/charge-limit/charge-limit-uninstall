@@ -1,0 +1,13 @@
+#!/bin/sh
+# Undo M-576 charge-limit: stop the timer, resume charging, remove files.
+set -u
+systemctl stop charge-limit-autoresume.timer 2>/dev/null
+systemctl disable --now charge-limit.timer 2>/dev/null
+systemctl stop charge-limit.service 2>/dev/null
+echo 1 > /sys/class/power_supply/pmi8998-charger/status && echo "charging resumed (USBIN_SUSPEND cleared)"
+logger -t charge-limit -- "uninstalled, charging resumed"
+rm -f /etc/systemd/system/charge-limit.service /etc/systemd/system/charge-limit.timer \
+      /etc/charge-limit.conf /usr/local/bin/charge-limit /run/charge-limit.state \
+      /usr/local/bin/charge-limit-pause /usr/local/bin/charge-limit-uninstall
+systemctl daemon-reload
+echo "online=$(cat /sys/class/power_supply/pmi8998-charger/online) status=$(cat /sys/class/power_supply/pmi8998-charger/status)"

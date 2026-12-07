@@ -1,0 +1,43 @@
+#!/bin/sh
+# charge-limit-pause (M-576): temporarily pause charge-limit, resume charging,
+# and auto-restart the timer after N minutes (default 30, max 240).
+#   charge-limit-pause [minutes]   pause (re-running replaces the auto-resume)
+#   charge-limit-pause --resume    restart the timer now
+#   charge-limit-pause --status    show timer / auto-resume state
+set -u
+CHG=/sys/class/power_supply/pmi8998-charger
+U=charge-limit-autoresume
+
+case "${1:-30}" in
+--resume)
+	systemctl stop "$U.timer" 2>/dev/null
+	systemctl start charge-limit.timer || exit 1
+	logger -t charge-limit -- "pause ended manually (by ${SUDO_USER:-$(id -un)}), timer restarted"
+	systemctl is-active charge-limit.timer
+	exit 0 ;;
+--status)
+	echo "charge-limit.timer: $(systemctl is-active charge-limit.timer)"
+	systemctl list-timers "$U.timer" --no-pager --all | sed -n '1,2p'
+	exit 0 ;;
+*[!0-9]*|'')
+	echo "usage: $0 [minutes|--resume|--status]" >&2; exit 2 ;;
+esac
+
+min=$1
+if [ "$min" -lt 1 ] || [ "$min" -gt 240 ]; then
+	echo "minutes must be 1..240" >&2; exit 2
+fi
+
+# Arm the auto-resume FIRST, so a failure later never leaves the timer stopped.
+systemctl stop "$U.timer" "$U.service" 2>/dev/null
+systemctl reset-failed "$U.timer" "$U.service" 2>/dev/null
+systemd-run --quiet --unit="$U" --on-active="${min}m" --timer-property=AccuracySec=10s \
+	/bin/sh -c 'systemctl start charge-limit.timer && logger -t charge-limit -- "pause expired, timer restarted automatically"' \
+	|| { echo "ERROR: cannot arm auto-resume, not pausing" >&2; exit 1; }
+
+systemctl stop charge-limit.timer
+rm -f /run/charge-limit.state
+echo 1 > "$CHG/status" || echo "WARN: could not resume charging" >&2
+logger -t charge-limit -- "PAUSED for ${min} min (charging resumed); auto-restart armed ($U.timer)"
+echo "paused ${min} min; timer restarts at:"
+systemctl list-timers "$U.timer" --no-pager | sed -n '2p'

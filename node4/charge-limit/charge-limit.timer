@@ -1,0 +1,10 @@
+[Unit]
+Description=Run charge-limit every minute - M-576
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=60s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

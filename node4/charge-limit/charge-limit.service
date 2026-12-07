@@ -1,0 +1,7 @@
+[Unit]
+Description=Battery charge limit (stop >= STOP%%, resume < START%%) - M-576
+Documentation=file:///usr/local/bin/charge-limit
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/charge-limit
