@@ -1,4 +1,4 @@
-From 8eda399efa25ca3cf864f267ada52cdbef921293 Mon Sep 17 00:00:00 2001
+From f045618f9b4bf67155309a518de4988375c13f35 Mon Sep 17 00:00:00 2001
 From: Mouse <mouse@Mouses-MacBook-Pro.local>
 Date: Mon, 7 Dec 2026 07:23:17 +0800
 Subject: [PATCH 11/13] usb: typec: qcom: forward the TCPM input current limit
