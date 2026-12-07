@@ -1,4 +1,4 @@
-From 325fab8506cb6ba7f6e4530a120a713d26f4dc36 Mon Sep 17 00:00:00 2001
+From 97246e39a13cddb76ecc8f4d674916c4801345fc Mon Sep 17 00:00:00 2001
 From: Mouse <mouse@Mouses-MacBook-Pro.local>
 Date: Sun, 6 Dec 2026 22:07:25 +0800
 Subject: [PATCH 12/13] power: supply: qcom_smbx: make the fast charge current
@@ -22,7 +22,7 @@ M-597 (mouse9527/k8s#507).
  1 file changed, 51 insertions(+), 1 deletion(-)
 
 diff --git a/drivers/power/supply/qcom_smbx.c b/drivers/power/supply/qcom_smbx.c
-index 7f7a97d..c466862 100644
+index 9f114ff..6bd3afb 100644
 --- a/drivers/power/supply/qcom_smbx.c
 +++ b/drivers/power/supply/qcom_smbx.c
 @@ -207,6 +207,10 @@ enum smb_generation {
@@ -36,15 +36,15 @@ index 7f7a97d..c466862 100644
  #define TYPEC_RP_DEF_UA					500000
  #define TYPEC_RP_1P5_UA					1500000
  #define TYPEC_RP_3P0_UA					3000000
-@@ -280,6 +284,7 @@ struct smb_chip {
- 	unsigned int icl_cap_ua;	/* 0 = no cap, else max ICL from TCPM */
- 	bool source_known;		/* the port driver reported a limit */
- 	int source_ua;			/* its last report, see smb_icl_from_source() */
+@@ -284,6 +288,7 @@ struct smb_chip {
+ 	bool icl_fault_protected;	/* ... and the suspend was read back */
+ 	bool user_suspend;		/* USB input suspend requested via status */
+ 	struct delayed_work icl_retry_work;
 +	unsigned int fcc_max_ua;
  };
  
  struct smb_match_data {
-@@ -299,6 +304,7 @@ static enum power_supply_property smb_properties[] = {
+@@ -303,6 +308,7 @@ static enum power_supply_property smb_properties[] = {
  	POWER_SUPPLY_PROP_HEALTH,
  	POWER_SUPPLY_PROP_ONLINE,
  	POWER_SUPPLY_PROP_USB_TYPE,
@@ -52,7 +52,7 @@ index 7f7a97d..c466862 100644
  };
  
  static int smb_get_prop_usb_online(struct smb_chip *chip, int *val)
-@@ -465,6 +471,32 @@ static int smb_set_current_limit(struct smb_chip *chip, unsigned int val)
+@@ -469,6 +475,32 @@ static int smb_set_current_limit(struct smb_chip *chip, unsigned int val)
  			    val_raw);
  }
  
@@ -85,7 +85,7 @@ index 7f7a97d..c466862 100644
  /*
   * Current the Type-C source advertises with its Rp, when we are the sink.
   * Returns 0 when there is nothing to use (not attached, we are the source,
-@@ -885,6 +917,8 @@ static int smb_get_property(struct power_supply *psy,
+@@ -1005,6 +1037,8 @@ static int smb_get_property(struct power_supply *psy,
  		return smb_get_prop_health(chip, &val->intval);
  	case POWER_SUPPLY_PROP_USB_TYPE:
  		return smb_apsd_get_charger_type(chip, &val->intval);
@@ -94,7 +94,7 @@ index 7f7a97d..c466862 100644
  	default:
  		dev_err(chip->dev, "invalid property: %d\n", psp);
  		return -EINVAL;
-@@ -906,6 +940,8 @@ static int smb_set_property(struct power_supply *psy,
+@@ -1025,6 +1059,8 @@ static int smb_set_property(struct power_supply *psy,
  	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
  		/* kernel only: from the Type-C port driver */
  		return smb_set_source_limit(chip, psy, val->intval);
@@ -103,7 +103,7 @@ index 7f7a97d..c466862 100644
  	default:
  		dev_err(chip->dev, "No setter for property: %d\n", psp);
  		return -EINVAL;
-@@ -918,6 +954,7 @@ static int smb_property_is_writable(struct power_supply *psy,
+@@ -1037,6 +1073,7 @@ static int smb_property_is_writable(struct power_supply *psy,
  	switch (psp) {
  	case POWER_SUPPLY_PROP_STATUS:
  	case POWER_SUPPLY_PROP_CURRENT_MAX:
@@ -111,7 +111,7 @@ index 7f7a97d..c466862 100644
  		return 1;
  	default:
  		return 0;
-@@ -1461,9 +1498,22 @@ static int smb_probe(struct platform_device *pdev)
+@@ -1584,9 +1621,22 @@ static int smb_probe(struct platform_device *pdev)
  	 * fast charging rate. Once temperature monitoring is hooked up we
  	 * would expect this to be changed dynamically based on temperature
  	 * reporting.

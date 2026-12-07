@@ -1,4 +1,4 @@
-From dc1bb1884b28a7f2d750bc34ab92b9a8641d7858 Mon Sep 17 00:00:00 2001
+From 8eda399efa25ca3cf864f267ada52cdbef921293 Mon Sep 17 00:00:00 2001
 From: Mouse <mouse@Mouses-MacBook-Pro.local>
 Date: Mon, 7 Dec 2026 07:23:17 +0800
 Subject: [PATCH 11/13] usb: typec: qcom: forward the TCPM input current limit
@@ -20,16 +20,23 @@ applies), else the allowed current in uA. Sinking off is reported before
 the port changes, sinking on after it. If the charger has not registered
 yet, nothing is forwarded; it reads TCPM's power supply when it probes.
 
+The charger returns an error only if it could neither confirm the
+limit nor confirm its input suspended. TCPM ignores the return value at
+PS_RDY and in SNK_TRANSITION_SINK, so while sinking such an error
+triggers tcpm_port_error_recovery(): the port is reset, sinking stops
+and the contract is renegotiated. Not while not sinking, which is where
+the recovery leads.
+
 Without the property nothing changes.
 
 M-597 (mouse9527/k8s#507), re-review finding on pmos-polaris#4.
 ---
- drivers/usb/typec/tcpm/qcom/qcom_pmic_typec.c | 81 +++++++++++++++++++
- drivers/usb/typec/tcpm/qcom/qcom_pmic_typec.h |  5 ++
- 2 files changed, 86 insertions(+)
+ drivers/usb/typec/tcpm/qcom/qcom_pmic_typec.c | 93 +++++++++++++++++++
+ drivers/usb/typec/tcpm/qcom/qcom_pmic_typec.h |  5 +
+ 2 files changed, 98 insertions(+)
 
 diff --git a/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec.c b/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec.c
-index 98642b5..d955f42 100644
+index 98642b5..d545064 100644
 --- a/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec.c
 +++ b/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec.c
 @@ -11,6 +11,7 @@
@@ -40,7 +47,7 @@ index 98642b5..d955f42 100644
  #include <linux/regmap.h>
  #include <linux/regulator/consumer.h>
  #include <linux/slab.h>
-@@ -41,6 +42,79 @@ static int qcom_pmic_typec_init(struct tcpc_dev *tcpc)
+@@ -41,6 +42,91 @@ static int qcom_pmic_typec_init(struct tcpc_dev *tcpc)
  	return 0;
  }
  
@@ -68,10 +75,22 @@ index 98642b5..d955f42 100644
 +	ret = power_supply_set_property(psy, POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
 +					&val);
 +	power_supply_put(psy);
-+	if (ret)
-+		dev_warn_ratelimited(tcpm->dev,
-+				     "failed to set charger input current limit: %d\n",
-+				     ret);
++
++	/*
++	 * The charger returns an error only if it could neither confirm the
++	 * limit nor confirm its input suspended. While sinking, TCPM would
++	 * go on with the contract regardless (it ignores the return value at
++	 * PS_RDY and in SNK_TRANSITION_SINK), so end the contract: error
++	 * recovery resets the port, stops sinking and renegotiates. Not while
++	 * not sinking, which is where the recovery itself ends up.
++	 */
++	if (ret) {
++		dev_err(tcpm->dev, "charger did not take input limit %d uA: %d%s\n",
++			val.intval, ret,
++			tcpm->sinking && tcpm->tcpm_port ? ", error recovery" : "");
++		if (tcpm->sinking && tcpm->tcpm_port)
++			tcpm_port_error_recovery(tcpm->tcpm_port);
++	}
 +
 +	return ret;
 +}
@@ -120,7 +139,7 @@ index 98642b5..d955f42 100644
  static int qcom_pmic_typec_probe(struct platform_device *pdev)
  {
  	struct pmic_typec *tcpm;
-@@ -77,6 +151,13 @@ static int qcom_pmic_typec_probe(struct platform_device *pdev)
+@@ -77,6 +163,13 @@ static int qcom_pmic_typec_probe(struct platform_device *pdev)
  	if (ret)
  		return ret;
  
