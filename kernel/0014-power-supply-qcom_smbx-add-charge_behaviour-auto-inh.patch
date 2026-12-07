@@ -1,0 +1,160 @@
+From 0f22dfd3a8f5fb22e27cd512a156a7e56ecae073 Mon Sep 17 00:00:00 2001
+From: Mouse <mouse@Mouses-MacBook-Pro.local>
+Date: Mon, 7 Dec 2026 14:18:37 +0800
+Subject: [PATCH 14/15] power: supply: qcom_smbx: add charge_behaviour (auto /
+ inhibit-charge)
+
+The only way to stop charging was the status property, which suspends
+the USB input: the phone then runs from the battery and a charge limit
+cycles the battery between its thresholds.
+
+Expose CHARGING_ENABLE_CMD as the standard charge_behaviour property:
+"inhibit-charge" clears the bit, so the battery is not charged while
+the USB input stays on and supplies the system; "auto" sets it again.
+The write is read back (the PMIC regmap has no cache) and fails with
+-EIO if the register does not hold the requested state. The init
+sequence already selects the command register as the charge enable
+source and sets the bit, so every probe starts with "auto".
+
+Report a change after charge_behaviour and status writes, so the fuel
+gauge, which copies the charger status on a change notification, does
+not keep reporting "Charging" while charging is off.
+
+M-597 (mouse9527/k8s#507): Owner decision 2026-12-07, charge limit
+with the USB input kept on.
+---
+ drivers/power/supply/qcom_smbx.c | 76 +++++++++++++++++++++++++++++++-
+ 1 file changed, 75 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/power/supply/qcom_smbx.c b/drivers/power/supply/qcom_smbx.c
+index ccf9d30..2a422c8 100644
+--- a/drivers/power/supply/qcom_smbx.c
++++ b/drivers/power/supply/qcom_smbx.c
+@@ -309,6 +309,7 @@ static enum power_supply_property smb_properties[] = {
+ 	POWER_SUPPLY_PROP_ONLINE,
+ 	POWER_SUPPLY_PROP_USB_TYPE,
+ 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX,
++	POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
+ };
+ 
+ static int smb_get_prop_usb_online(struct smb_chip *chip, int *val)
+@@ -501,6 +502,68 @@ static int smb_set_fcc(struct smb_chip *chip, int val)
+ 			    val / CURRENT_SCALE_FACTOR);
+ }
+ 
++/*
++ * Battery charging on/off, independent of the USB input. With charging
++ * inhibited the USB input stays on and supplies the system, the battery
++ * is neither charged nor (outside load peaks) discharged. Suspending the
++ * input instead (status = 0) makes the phone run from the battery.
++ *
++ * CHGR_CFG2 (init sequence) selects the command register as the charge
++ * enable source, the init sequence also sets CHARGING_ENABLE_CMD, so
++ * every probe starts with charging enabled ("auto").
++ */
++static int smb_get_charge_behaviour(struct smb_chip *chip, int *val)
++{
++	unsigned int cmd;
++	int rc;
++
++	rc = regmap_read(chip->regmap, chip->base + CHARGING_ENABLE_CMD, &cmd);
++	if (rc < 0)
++		return rc;
++
++	*val = (cmd & CHARGING_ENABLE_CMD_BIT) ?
++	       POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO :
++	       POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE;
++	return 0;
++}
++
++/* Returns 0 only if the register reads back the requested state. */
++static int smb_set_charge_behaviour(struct smb_chip *chip,
++				    struct power_supply *psy, int val)
++{
++	unsigned int cmd;
++	bool enable;
++	int rc;
++
++	switch (val) {
++	case POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO:
++		enable = true;
++		break;
++	case POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE:
++		enable = false;
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	rc = regmap_update_bits(chip->regmap, chip->base + CHARGING_ENABLE_CMD,
++				CHARGING_ENABLE_CMD_BIT,
++				enable ? CHARGING_ENABLE_CMD_BIT : 0);
++	if (!rc)
++		rc = regmap_read(chip->regmap, chip->base + CHARGING_ENABLE_CMD,
++				 &cmd);
++	if (!rc && !!(cmd & CHARGING_ENABLE_CMD_BIT) != enable)
++		rc = -EIO;
++	if (rc)
++		dev_err(chip->dev, "charging %s not confirmed: %d\n",
++			enable ? "enable" : "inhibit", rc);
++
++	/* the fuel gauge copies our status when we report a change */
++	power_supply_changed(psy);
++
++	return rc;
++}
++
+ /*
+  * Current the Type-C source advertises with its Rp, when we are the sink.
+  * Returns 0 when there is nothing to use (not attached, we are the source,
+@@ -1059,6 +1122,8 @@ static int smb_get_property(struct power_supply *psy,
+ 		return smb_apsd_get_charger_type(chip, &val->intval);
+ 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX:
+ 		return smb_get_fcc(chip, &val->intval);
++	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
++		return smb_get_charge_behaviour(chip, &val->intval);
+ 	default:
+ 		dev_err(chip->dev, "invalid property: %d\n", psp);
+ 		return -EINVAL;
+@@ -1070,10 +1135,14 @@ static int smb_set_property(struct power_supply *psy,
+ 			     const union power_supply_propval *val)
+ {
+ 	struct smb_chip *chip = power_supply_get_drvdata(psy);
++	int ret;
+ 
+ 	switch (psp) {
+ 	case POWER_SUPPLY_PROP_STATUS:
+-		return smb_set_user_suspend(chip, !val->intval);
++		ret = smb_set_user_suspend(chip, !val->intval);
++		/* the fuel gauge copies our status when we report a change */
++		power_supply_changed(psy);
++		return ret;
+ 	case POWER_SUPPLY_PROP_CURRENT_MAX:
+ 		return smb_set_user_current_limit(chip, val->intval);
+ 	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
+@@ -1081,6 +1150,8 @@ static int smb_set_property(struct power_supply *psy,
+ 		return smb_set_source_limit(chip, psy, val->intval);
+ 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX:
+ 		return smb_set_fcc(chip, val->intval);
++	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
++		return smb_set_charge_behaviour(chip, psy, val->intval);
+ 	default:
+ 		dev_err(chip->dev, "No setter for property: %d\n", psp);
+ 		return -EINVAL;
+@@ -1094,6 +1165,7 @@ static int smb_property_is_writable(struct power_supply *psy,
+ 	case POWER_SUPPLY_PROP_STATUS:
+ 	case POWER_SUPPLY_PROP_CURRENT_MAX:
+ 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX:
++	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
+ 		return 1;
+ 	default:
+ 		return 0;
+@@ -1156,6 +1228,8 @@ static const struct power_supply_desc smb_psy_desc = {
+ 		     BIT(POWER_SUPPLY_USB_TYPE_CDP) |
+ 		     BIT(POWER_SUPPLY_USB_TYPE_DCP) |
+ 		     BIT(POWER_SUPPLY_USB_TYPE_UNKNOWN),
++	.charge_behaviours = BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO) |
++			     BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE),
+ 	.properties = smb_properties,
+ 	.num_properties = ARRAY_SIZE(smb_properties),
+ 	.get_property = smb_get_property,
