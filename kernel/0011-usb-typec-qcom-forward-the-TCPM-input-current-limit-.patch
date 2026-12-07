@@ -1,0 +1,171 @@
+From f045618f9b4bf67155309a518de4988375c13f35 Mon Sep 17 00:00:00 2001
+From: Mouse <mouse@Mouses-MacBook-Pro.local>
+Date: Mon, 7 Dec 2026 07:23:17 +0800
+Subject: [PATCH 11/13] usb: typec: qcom: forward the TCPM input current limit
+ to the charger
+
+TCPM calls tcpc->set_current_limit() synchronously from its state
+machine for every change of the allowed input current: the PD contract
+at PS_RDY, the standby current before a voltage transition, 0 on reset,
+and the Rp current of a non-PD source when Rp changes. It calls
+tcpc->set_vbus() when sinking starts or stops (attach, hard reset,
+detach). Its power supply only reports these asynchronously, through
+power_supply_changed(), so a charger that follows the power supply
+keeps drawing the old current until its work runs.
+
+If the port node has a "qcom,charger" phandle, forward both to that
+charger synchronously, as POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT: -1
+while not sinking, 0 when no current is known (default Rp, BC1.2
+applies), else the allowed current in uA. Sinking off is reported before
+the port changes, sinking on after it. If the charger has not registered
+yet, nothing is forwarded; it reads TCPM's power supply when it probes.
+
+The charger returns an error only if it could neither confirm the
+limit nor confirm its input suspended. TCPM ignores the return value at
+PS_RDY and in SNK_TRANSITION_SINK, so while sinking such an error
+triggers tcpm_port_error_recovery(): the port is reset, sinking stops
+and the contract is renegotiated. Not while not sinking, which is where
+the recovery leads.
+
+Without the property nothing changes.
+
+M-597 (mouse9527/k8s#507), re-review finding on pmos-polaris#4.
+---
+ drivers/usb/typec/tcpm/qcom/qcom_pmic_typec.c | 93 +++++++++++++++++++
+ drivers/usb/typec/tcpm/qcom/qcom_pmic_typec.h |  5 +
+ 2 files changed, 98 insertions(+)
+
+diff --git a/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec.c b/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec.c
+index 98642b5..d545064 100644
+--- a/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec.c
++++ b/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec.c
+@@ -11,6 +11,7 @@
+ #include <linux/of.h>
+ #include <linux/of_graph.h>
+ #include <linux/platform_device.h>
++#include <linux/power_supply.h>
+ #include <linux/regmap.h>
+ #include <linux/regulator/consumer.h>
+ #include <linux/slab.h>
+@@ -41,6 +42,91 @@ static int qcom_pmic_typec_init(struct tcpc_dev *tcpc)
+ 	return 0;
+ }
+ 
++/*
++ * Tell the charger named by "qcom,charger" how much input current the
++ * source allows: -1 while not sinking, 0 for "not known" (default Rp,
++ * BC1.2 applies), else the current in uA. This runs synchronously in
++ * TCPM's state machine (set_current_limit for the PD contract, the
++ * standby current before a voltage transition, 0 on reset, and Rp changes
++ * of a non-PD source; set_vbus for sinking on/off), so a lower limit is
++ * applied before TCPM continues. If the charger has not registered yet,
++ * it reads TCPM's power supply when it probes.
++ */
++static int qcom_pmic_typec_notify_charger(struct pmic_typec *tcpm)
++{
++	union power_supply_propval val;
++	struct power_supply *psy;
++	int ret;
++
++	psy = power_supply_get_by_reference(dev_fwnode(tcpm->dev), "qcom,charger");
++	if (IS_ERR_OR_NULL(psy))
++		return psy ? PTR_ERR(psy) : -ENODEV;
++
++	val.intval = tcpm->sinking ? min_t(u32, tcpm->limit_ma, 10000) * 1000 : -1;
++	ret = power_supply_set_property(psy, POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
++					&val);
++	power_supply_put(psy);
++
++	/*
++	 * The charger returns an error only if it could neither confirm the
++	 * limit nor confirm its input suspended. While sinking, TCPM would
++	 * go on with the contract regardless (it ignores the return value at
++	 * PS_RDY and in SNK_TRANSITION_SINK), so end the contract: error
++	 * recovery resets the port, stops sinking and renegotiates. Not while
++	 * not sinking, which is where the recovery itself ends up.
++	 */
++	if (ret) {
++		dev_err(tcpm->dev, "charger did not take input limit %d uA: %d%s\n",
++			val.intval, ret,
++			tcpm->sinking && tcpm->tcpm_port ? ", error recovery" : "");
++		if (tcpm->sinking && tcpm->tcpm_port)
++			tcpm_port_error_recovery(tcpm->tcpm_port);
++	}
++
++	return ret;
++}
++
++static int qcom_pmic_typec_set_current_limit(struct tcpc_dev *tcpc, u32 max_ma,
++					     u32 mv)
++{
++	struct pmic_typec *tcpm = tcpc_to_tcpm(tcpc);
++
++	tcpm->limit_ma = max_ma;
++
++	return qcom_pmic_typec_notify_charger(tcpm);
++}
++
++static int qcom_pmic_typec_set_vbus(struct tcpc_dev *tcpc, bool on, bool sink)
++{
++	struct pmic_typec *tcpm = tcpc_to_tcpm(tcpc);
++	bool was_sinking = tcpm->sinking;
++	int ret;
++
++	/* stop drawing before the port changes, start after it did */
++	if (was_sinking && !sink) {
++		tcpm->sinking = false;
++		qcom_pmic_typec_notify_charger(tcpm);
++	}
++
++	ret = tcpm->port_set_vbus(tcpc, on, sink);
++
++	if (ret) {
++		/* TCPM keeps its previous charge state on error */
++		if (tcpm->sinking != was_sinking) {
++			tcpm->sinking = was_sinking;
++			qcom_pmic_typec_notify_charger(tcpm);
++		}
++		return ret;
++	}
++
++	if (!was_sinking && sink) {
++		tcpm->sinking = true;
++		qcom_pmic_typec_notify_charger(tcpm);
++	}
++
++	return 0;
++}
++
+ static int qcom_pmic_typec_probe(struct platform_device *pdev)
+ {
+ 	struct pmic_typec *tcpm;
+@@ -77,6 +163,13 @@ static int qcom_pmic_typec_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		return ret;
+ 
++	if (fwnode_property_present(dev_fwnode(dev), "qcom,charger") &&
++	    tcpm->tcpc.set_vbus) {
++		tcpm->port_set_vbus = tcpm->tcpc.set_vbus;
++		tcpm->tcpc.set_vbus = qcom_pmic_typec_set_vbus;
++		tcpm->tcpc.set_current_limit = qcom_pmic_typec_set_current_limit;
++	}
++
+ 	if (res->pdphy_res) {
+ 		ret = of_property_read_u32_index(np, "reg", 1, &base);
+ 		if (ret)
+diff --git a/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec.h b/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec.h
+index d3c95f2..6871fc2 100644
+--- a/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec.h
++++ b/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec.h
+@@ -20,6 +20,11 @@ struct pmic_typec {
+ 	int (*port_start)(struct pmic_typec *tcpm,
+ 			  struct tcpm_port *tcpm_port);
+ 	void (*port_stop)(struct pmic_typec *tcpm);
++
++	/* "qcom,charger": forward TCPM's input current limit to it */
++	bool			sinking;
++	u32			limit_ma;
++	int (*port_set_vbus)(struct tcpc_dev *tcpc, bool on, bool sink);
+ };
+ 
+ #define tcpc_to_tcpm(_tcpc_) container_of(_tcpc_, struct pmic_typec, tcpc)

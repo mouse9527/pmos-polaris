@@ -1,0 +1,234 @@
+#!/bin/sh
+# charge-limit: stop charging at >= STOP %, resume below START % (M-576, node4 / MIX 2S).
+# Two ways to stop charging, chosen by METHOD in the conf (M-597):
+#   inhibit: pmi8998-charger/charge_behaviour = inhibit-charge (kernel r105 with
+#            0014 and later). Only the battery charging is switched off; the USB
+#            input stays on and supplies the phone, the battery rests.
+#   suspend: pmi8998-charger/status = 0 suspends the USB input (PMIC USBIN_SUSPEND
+#            bit); the phone runs from the battery. The only way on older kernels.
+#   METHOD=auto (default): inhibit if charge_behaviour offers inhibit-charge, else
+#   suspend. METHOD=inhibit falls back to suspend (with an error in the log) when
+#   inhibit-charge is missing or not confirmed, so the limit still holds.
+# Resuming always sets charge_behaviour = auto (if present) and status = 1.
+# The dock / NIC keep their own power; tested 2026-12-06.
+# Fail-safe: any read error -> resume charging.
+# M-593: if ICL_UA is set in the conf, the USB input current limit (current_max)
+# is re-applied on every run, charging or not (the driver resets it to the
+# BC1.2 value, 500 mA for SDP, on plug events). Unset ICL_UA = old behaviour.
+#   ICL_UA=<uA>   fixed limit (multiple of 25000)
+#   ICL_UA=auto   follow what the source advertises: max(Type-C Rp current,
+#                 BC1.2 result); unreadable / not attached -> 500 mA + log.
+
+CONF=${CONF:-/etc/charge-limit.conf}
+CHG=${CHG:-/sys/class/power_supply/pmi8998-charger}
+BAT=${BAT:-/sys/class/power_supply/qcom-battery}
+STATE=${STATE:-/run/charge-limit.state}   # tmpfs: cleared on boot
+TAG=${TAG:-charge-limit}
+
+STOP=80
+START=70
+METHOD=auto
+[ -r "$CONF" ] && . "$CONF"
+
+log() { logger -t "$TAG" -- "$*"; }
+
+snap() {
+	echo "cap=$(cat $BAT/capacity 2>/dev/null)% bat_ua=$(cat $BAT/current_now 2>/dev/null)" \
+	     "vbat_uv=$(cat $BAT/voltage_now 2>/dev/null) temp=$(cat $BAT/temp 2>/dev/null)" \
+	     "chg=$(cat $CHG/status 2>/dev/null) online=$(cat $CHG/online 2>/dev/null)" \
+	     "behaviour=$(behaviour_now)" \
+	     "eth0_carrier=$(cat /sys/class/net/eth0/carrier 2>/dev/null)"
+}
+
+# PMI8998 (SPMI sid 2) registers, read-only via regmap debugfs. Each line of the
+# file is "aaaa: vv\n" (9 bytes), so register N starts at byte N*9.
+# Note: reading current_max returns ICL_STATUS (the AICL result), not the setting.
+ICL_REGS=${ICL_REGS:-/sys/kernel/debug/regmap/0-02/registers}
+ICL_LAST=${ICL_LAST:-/run/charge-limit.icl}   # last auto decision, for change-only logging
+reg() { # $1 = register (hex, e.g. 0x130b) -> decimal value; fails on any parse error
+	r=$(dd if="$ICL_REGS" bs=9 skip=$(($1)) count=1 2>/dev/null)
+	want=$(printf '%04x' $(($1)))
+	case "$r" in
+		"$want: "[0-9a-f][0-9a-f]) echo $(( 0x${r#"$want: "} )) ;;
+		*) return 1 ;;
+	esac
+}
+icl_cfg_ua() { # USBIN_CURRENT_LIMIT_CFG 0x1370, 25 mA/step
+	v=$(reg 0x1370) || return 1
+	echo $(( v * 25000 ))
+}
+icl_auto() { # -> "<uA> <reason>"; rc 1 = read/decode failure, rc 2 = no source attached
+	s4=$(reg 0x130e) || { echo "read TYPE_C_STATUS_4 failed"; return 1; }
+	# bit0 CC_ATTACHED, bit7 UFP_DFP_MODE_STATUS (1 = we are DFP/source)
+	if [ $((s4 & 0x81)) -ne 1 ]; then echo "not attached as sink (TYPE_C_STATUS_4=$s4)"; return 2; fi
+	s1=$(reg 0x130b) || { echo "read TYPE_C_STATUS_1 failed"; return 1; }
+	case $((s1 & 0xe0)) in
+		128) rp=500000;  rpn=default ;;
+		64)  rp=1500000; rpn=1.5A ;;
+		32)  rp=3000000; rpn=3A ;;
+		*)   echo "Rp unknown (TYPE_C_STATUS_1=$s1)"; return 1 ;;
+	esac
+	ap=$(reg 0x1308) || { echo "read APSD_RESULT failed"; return 1; }
+	# CDP bit2 / DCP bit3 / OCP bit1 / FLOAT bit4 -> 1.5 A (what the driver uses); else SDP 500 mA
+	if [ $((ap & 0x1e)) -ne 0 ]; then bc=1500000; else bc=500000; fi
+	t=$rp; [ "$bc" -gt "$t" ] && t=$bc
+	echo "$t Rp=$rpn BC1.2=$((bc / 1000))mA"
+}
+
+set_icl() { # M-593: re-apply input current limit; read/write failure = failure
+	[ -n "${ICL_UA:-}" ] || return 0
+	rc=0
+	if [ "$ICL_UA" = auto ]; then
+		out=$(icl_auto); arc=$?
+		case $arc in
+			0) target=${out%% *}; why="auto: ${out#* }" ;;
+			2) target=500000; why="auto: $out -> 500 mA" ;;
+			*) target=500000; why="auto FALLBACK 500 mA: $out"; rc=1 ;;
+		esac
+		if [ "$(cat "$ICL_LAST" 2>/dev/null)" != "$target $why" ]; then
+			echo "$target $why" > "$ICL_LAST"
+			if [ "$rc" -ne 0 ]; then log "ERROR: ICL $why"; else log "ICL target ${target} uA ($why)"; fi
+		fi
+	else
+		target=$ICL_UA
+		case "$target" in
+			''|*[!0-9]*) log "ERROR: bad ICL_UA='$ICL_UA'"; return 1 ;;
+		esac
+	fi
+	if [ $((target % 25000)) -ne 0 ]; then
+		log "ERROR: ICL target $target is not a multiple of 25000"; return 1
+	fi
+	if ! have=$(icl_cfg_ua); then
+		# Cannot verify; still push the target (the safe 500 mA in fallback) and report failure.
+		echo "$target" > "$CHG/current_max" 2>/dev/null
+		log "ERROR: cannot read USBIN ICL setting from $ICL_REGS (wrote $target unverified)"; return 1
+	fi
+	if [ "$have" != "$target" ]; then
+		if ! echo "$target" > "$CHG/current_max" 2>/dev/null; then
+			log "ERROR: write current_max=$target failed (setting was $have)"; return 1
+		fi
+		if ! now=$(icl_cfg_ua) || [ "$now" != "$target" ]; then
+			log "ERROR: USBIN ICL setting readback '${now:-}' != $target (was $have)"; return 1
+		fi
+		log "USBIN ICL setting $have -> $now uA (AICL result now $(cat "$CHG/current_max" 2>/dev/null) uA)"
+	fi
+	return $rc
+}
+
+# charge_behaviour (M-597): the current value is the one in brackets, e.g.
+# "auto [inhibit-charge]". Empty if the attribute does not exist.
+behaviour_now() {
+	sed -n 's/.*\[\([a-z-]*\)\].*/\1/p' "$CHG/charge_behaviour" 2>/dev/null
+}
+behaviour_ok() { # inhibit-charge is offered
+	[ -w "$CHG/charge_behaviour" ] && grep -q 'inhibit-charge' "$CHG/charge_behaviour" 2>/dev/null
+}
+set_behaviour() { # $1 = auto|inhibit-charge; success only if read back
+	[ "$(behaviour_now)" = "$1" ] && return 0
+	echo "$1" > "$CHG/charge_behaviour" 2>/dev/null || return 1
+	[ "$(behaviour_now)" = "$1" ]
+}
+stop_method() { # -> inhibit|suspend (errors go to the log, not stdout)
+	case "$METHOD" in
+		suspend) echo suspend ;;
+		auto) if behaviour_ok; then echo inhibit; else echo suspend; fi ;;
+		inhibit)
+			if behaviour_ok; then echo inhibit; else
+				log "ERROR: METHOD=inhibit, but $CHG/charge_behaviour offers no inhibit-charge; suspending the USB input instead"
+				echo suspend
+			fi ;;
+		*) log "ERROR: bad METHOD='$METHOD'; suspending the USB input"; echo suspend ;;
+	esac
+}
+set_usbin() { # $1 = 0 (suspend) | 1 (on)
+	# Always written, every run, even if the PMIC suspend bit (0x1340) already
+	# matches: the driver keeps the request (user_suspend) apart from the bit.
+	# While an ICL fault holds the input suspended the bit says "suspended"
+	# whatever was requested, and when the fault clears the driver restores the
+	# last request. Skipping the write could leave an old request in force, e.g.
+	# a stop that the driver never saw, so the input would come back on.
+	# (charge_behaviour has no such bookkeeping, it is only written on change.)
+	echo "$1" > "$CHG/status" 2>/dev/null
+}
+
+set_input() { # $1 = suspend|resume, $2 = reason
+	# The wanted state is re-checked every run so an external reset (charger
+	# replug, driver reload, reboot) is corrected; only transitions are logged.
+	before=$(snap)
+	irc=0   # not rc: set_icl uses rc (sh variables are global)
+	if [ "$1" = suspend ]; then
+		how=$(stop_method)
+		if [ "$how" = inhibit ]; then
+			if set_behaviour inhibit-charge; then
+				# keep (or put back) the USB input on: it supplies the phone
+				if ! set_usbin 1; then
+					log "ERROR: charging inhibited, but USB input resume (status=1) failed ($2) -> $(snap)"
+					irc=1
+				fi
+			else
+				log "ERROR: charge_behaviour=inhibit-charge not confirmed (now '$(behaviour_now)'); suspending the USB input instead ($2)"
+				how=suspend
+			fi
+		fi
+		if [ "$how" = suspend ] && ! set_usbin 0; then
+			log "ERROR: write 0 to $CHG/status failed ($1, $2) -> $(snap)"
+			return 1
+		fi
+	else
+		how=on
+		if [ -e "$CHG/charge_behaviour" ] && ! set_behaviour auto; then
+			log "ERROR: charge_behaviour=auto not confirmed (now '$(behaviour_now)') ($2)"
+			irc=1
+		fi
+		if ! set_usbin 1; then
+			log "ERROR: write 1 to $CHG/status failed ($1, $2) -> $(snap)"
+			return 1
+		fi
+	fi
+	if [ "$(cat "$STATE" 2>/dev/null)" != "$1 $how" ]; then
+		echo "$1 $how" > "$STATE"
+		sleep 5   # let the fuel gauge current settle
+		log "$1 charging ($how; $2); before: $before; after: $(snap)"
+	fi
+	# ICL is kept right in all states (the setting is just a register while
+	# USBIN is suspended), so it is correct right after boot / replug too.
+	set_icl || return 1
+	return $irc
+}
+
+# Charger driver not probed yet (early boot): nothing to do this round.
+if [ ! -w "$CHG/status" ]; then
+	exit 0
+fi
+
+cap=$(cat "$BAT/capacity" 2>/dev/null)
+case "$cap" in
+	''|*[!0-9]*)
+		log "ERROR: cannot read capacity ('$cap'), fail-safe resume"
+		set_input resume "fail-safe"
+		exit 1 ;;
+esac
+
+case "$STOP$START" in
+	*[!0-9]*|'') log "ERROR: bad config STOP=$STOP START=$START, fail-safe resume"; set_input resume "bad config"; exit 1 ;;
+esac
+if [ "$START" -ge "$STOP" ]; then
+	log "ERROR: START=$START >= STOP=$STOP, fail-safe resume"; set_input resume "bad config"; exit 1
+fi
+
+cur=$(cat "$STATE" 2>/dev/null)
+cur=${cur%% *}   # "suspend <method>" | "resume on"
+
+if [ "$cap" -ge "$STOP" ]; then
+	set_input suspend "cap ${cap}% >= ${STOP}%" || exit 1
+elif [ "$cap" -lt "$START" ]; then
+	set_input resume "cap ${cap}% < ${START}%" || exit 1
+elif [ "$cur" = suspend ]; then
+	# Hysteresis band: keep the current state.
+	set_input suspend "cap ${cap}% in band ${START}-${STOP}%" || exit 1
+else
+	# Band with state resume, or unknown (first run after boot; the PMIC may keep
+	# USBIN_SUSPEND across warm reboot) -> charge up to STOP.
+	set_input resume "cap ${cap}% in band ${START}-${STOP}%" || exit 1
+fi
+exit 0

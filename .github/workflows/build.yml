@@ -17,9 +17,11 @@ env:
   PMAPORTS_BRANCH: "v26.06"
   DEVICE: "xiaomi-polaris"
   KERNEL_PKG: "linux-postmarketos-qcom-sdm845"
-  KERNEL_PKGREL: "104"
-  # M-577: own kernel release (uname -r), so the r103 module tree can stay next to it
-  KERNEL_LOCALVERSION: "-sdm845-r104"
+  KERNEL_PKGREL: "106"
+  # M-577: own kernel release (uname -r), so the previous module tree can stay next to it
+  # M-597: r105 (USB PD sink, Type-C Rp ICL, configurable fast charge current)
+  # M-597: r106 (charge_behaviour inhibit-charge, Type-C attach present at boot)
+  KERNEL_LOCALVERSION: "-sdm845-r106"
   # M-577: kernel package dir in pmaports v26.06 must be the one r102/r103 were built from
   # (commit 2b81e08d "upgrade kernel to 7.1rc1"); fail instead of silently building another kernel
   KERNEL_PKG_TREE: "50b5594912684e477eafaab541bf9afc9accfd9e"
@@ -159,6 +161,7 @@ jobs:
           dtc -I dtb -O dts -q polaris.dtb > polaris.dts
           chg=/soc@0/spmi@c440000/pmic@2/charger@1000
           fg=/soc@0/spmi@c440000/pmic@2/fuel-gauge@4000
+          typec=/soc@0/spmi@c440000/pmic@2/typec@1300
           get() { fdtget -t "$1" polaris.dtb "$2" "$3" 2>/dev/null || echo "<none>"; }
           check() { # name actual expected
             if [ "$2" = "$3" ] && [ "$2" != "<none>" ]; then echo "ok dtb $1 = $2"; else echo "MISSING dtb $1 = $2 (want $3)"; fi
@@ -175,6 +178,38 @@ jobs:
             check "$fg power-supplies -> charger" "$(get u "$fg" power-supplies)" "$chg_ph"
             # M-577: dwc3 in host mode (0002), so boot-deploy keeps host mode on kernel upgrades
             check "/soc@0/usb@a6f8800/usb@a600000 dr_mode" "$(get s /soc@0/usb@a6f8800/usb@a600000 dr_mode)" host
+            # M-597: no usb-role-switch on dwc3, so TCPM cannot move USB away from host mode
+            if fdtget polaris.dtb /soc@0/usb@a6f8800/usb@a600000 usb-role-switch >/dev/null 2>&1; then
+              echo "MISSING dtb /soc@0/usb@a6f8800/usb@a600000 usb-role-switch must be absent"
+            else echo "ok dtb /soc@0/usb@a6f8800/usb@a600000 usb-role-switch absent"; fi
+            # M-597: PMI8998 Type-C/PD port as a sink, 5V default caps, fast charge limit
+            check "$typec compatible" "$(get s "$typec" compatible)" qcom,pmi8998-typec
+            check "$typec status" "$(get s "$typec" status)" okay
+            # M-597: the port driver forwards TCPM's input current limit to this charger synchronously
+            check "$typec qcom,charger -> charger" "$(get u "$typec" qcom,charger)" "$chg_ph"
+            check "$typec/connector power-role" "$(get s "$typec/connector" power-role)" sink
+            check "$typec/connector data-role" "$(get s "$typec/connector" data-role)" device
+            check "$typec/connector caps-0 sink-pdos" "$(get x "$typec/connector/capabilities/caps-0" sink-pdos)" 401912c
+            check "$typec/connector caps-1 sink-pdos" "$(get x "$typec/connector/capabilities/caps-1" sink-pdos)" "401912c 2d096"
+            check "$chg qcom,fcc-max-microamp" "$(get u "$chg" qcom,fcc-max-microamp)" 700000
+          } | tee -a firmware-check.txt
+          # M-597: the Type-C module in the image knows the PMI8998 port
+          if sudo grep -q 'of:N\*T\*Cqcom,pmi8998-typec' "$root/usr/lib/modules/$release/modules.alias"; then
+            echo "ok module alias qcom,pmi8998-typec in modules.alias"
+          else echo "MISSING module alias qcom,pmi8998-typec in modules.alias"; fi | tee -a firmware-check.txt
+          # M-597 r106: 0014 (charge_behaviour) and 0015 (gen1 attach check) are in the built modules.
+          # Decompress to a file first: grep -q closing a pipe early would fail the step under pipefail.
+          sudo apt-get install -y -qq zstd > /dev/null
+          modchk() { # module path below kernel/, fixed string from the patch
+            sudo rm -f modchk.ko
+            if sudo zstd -q -d -o modchk.ko "$root/usr/lib/modules/$release/kernel/$1" \
+               && grep -a -q -F "$2" modchk.ko; then echo "ok module $1 has \"$2\""
+            else echo "MISSING module $1 string \"$2\""; fi
+            sudo rm -f modchk.ko
+          }
+          {
+            modchk drivers/power/supply/qcom_smbx.ko.zst "charging %s not confirmed"
+            modchk drivers/usb/typec/tcpm/qcom/qcom_pmic_tcpm.ko.zst "attach check gave up"
           } | tee -a firmware-check.txt
           if grep -q MISSING firmware-check.txt; then echo "firmware or DTB check failed, see firmware-check.txt"; exit 1; fi
 
@@ -189,6 +224,17 @@ jobs:
           cp kernel.config kernel-options.txt firmware-check.txt polaris.dts polaris.dtb build-info.txt out/
           echo "pmbootstrap $PMB_TAG, device $DEVICE, kernel $KERNEL_PKG r$KERNEL_PKGREL, $FW_PKG r$FW_PKGREL" >> out/build-info.txt
           find "$HOME/.local/var/pmbootstrap/packages" -name "$KERNEL_PKG-*-r$KERNEL_PKGREL.apk" -exec cp {} out/ \;
+          # M-597: compiler diagnostics for the files the kernel patches touch, from pmbootstrap's log.
+          # The CC lines show the log really contains the compiler output for them.
+          log="$HOME/.local/var/pmbootstrap/log.txt"
+          {
+            echo "# compiled (CC lines):"
+            cc=$(grep -E 'CC \[M\] +drivers/(power/supply/qcom_smbx|usb/typec/tcpm/qcom/qcom_pmic_typec[a-z0-9_]*)\.o|DTC +arch/arm64/boot/dts/qcom/sdm845-xiaomi-polaris\.dtb' "$log" | sed 's/^.*\(CC\|DTC\) /\1 /' | sort -u)
+            echo "${cc:-none found}"
+            echo "# warnings/errors (qcom_pmic_typec|qcom_smbx|polaris|pmi8998):"
+            grep -nE 'qcom_pmic_typec|qcom_smbx|polaris|pmi8998' "$log" | grep -iE 'warn|error' || echo "none"
+          } > out/compile-warnings.txt
+          cat out/compile-warnings.txt
           # M-613: nothing proprietary or secret may reach the (public) release
           if find out -name '*.img*' | grep -q .; then echo "image file in out/, refusing to publish"; exit 1; fi
           (cd out && sha256sum * > SHA256SUMS && cat SHA256SUMS)
@@ -207,5 +253,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           tag="build-${GITHUB_RUN_NUMBER}"
-          gh release create "$tag" out/* --title "$tag ($(git rev-parse --short HEAD))" \
+          gh release create "$tag" out/* --target "$(git rev-parse HEAD)" --title "$tag ($(git rev-parse --short HEAD))" \
             --notes "pmOS $PMAPORTS_BRANCH $DEVICE, systemd, console UI, kernel r$KERNEL_PKGREL with kernel/cilium.config. Rootfs image is zipped (Windows Expand-Archive works); the kernel .apk is for in-place upgrades (apk add --allow-untrusted). Commit $(git rev-parse HEAD)."

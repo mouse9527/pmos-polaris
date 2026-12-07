@@ -1,0 +1,57 @@
+From 4cd5ba9f44566bef70812ae2e1011f1a8071e591 Mon Sep 17 00:00:00 2001
+From: Mouse <mouse@Mouses-MacBook-Pro.local>
+Date: Sun, 6 Dec 2026 22:06:00 +0800
+Subject: [PATCH 08/13] usb: typec: qcom: gen1: unlock SEC_ACCESS before the
+ PBS workaround write
+
+TM_IO_DTEST4_SEL is at offset 0xe9 of the PMI8998 MISC peripheral
+(0x16e9). The downstream SMB2 driver treats every register at offset
+0xa0 and above as secure and writes 0xa5 to SEC_ACCESS (MISC + 0xd0)
+right before each write (smblib_write()/is_secure() in
+drivers/power/supply/qcom/smb-lib.c). The RFC writes the register
+directly, so the write is most likely dropped by the PMIC and the
+workaround is never applied. Do the same unlock as downstream.
+
+On node4 the register currently reads 0xa5 (left by the bootloader),
+which is the value downstream uses for every role except forced sink.
+
+M-597 (mouse9527/k8s#507).
+---
+ .../typec/tcpm/qcom/qcom_pmic_typec_port_gen1.c | 17 ++++++++++++++---
+ 1 file changed, 14 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port_gen1.c b/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port_gen1.c
+index 516e89f..a8e44ca 100644
+--- a/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port_gen1.c
++++ b/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port_gen1.c
+@@ -73,7 +73,9 @@
+ 
+ /* GEN1 TYPEC_PBS_WA_BIT workaround used by the downstream SMB2 driver. */
+ #define MISC_BASE_OFFSET                               0x300
+-#define TM_IO_DTEST4_SEL                               0xe9
++#define MISC_SEC_ACCESS                                0xd0
++#define MISC_SEC_UNLOCK                                0xa5
++#define TM_IO_DTEST4_SEL                              0xe9
+ #define PBS_CRUDE_SENSOR_ENABLE                                0xa5
+ 
+ /* Interrupt numbers */
+@@ -112,8 +114,17 @@ static void gen1_typec_pbs_wa(struct gen1_typec_port *port, bool sink)
+ 	unsigned int val = sink ? 0 : PBS_CRUDE_SENSOR_ENABLE;
+ 	int ret;
+ 
+-	ret = regmap_write(port->regmap, port->base +
+-			   MISC_BASE_OFFSET + TM_IO_DTEST4_SEL, val);
++	/*
++	 * TM_IO_DTEST4_SEL sits above offset 0xa0 of the MISC peripheral,
++	 * which the PMIC treats as secure: the downstream SMB2 driver
++	 * (smblib_write()/is_secure()) unlocks it by writing 0xa5 to
++	 * SEC_ACCESS right before every such write.
++	 */
++	ret = regmap_write(port->regmap, port->base + MISC_BASE_OFFSET +
++			   MISC_SEC_ACCESS, MISC_SEC_UNLOCK);
++	if (!ret)
++		ret = regmap_write(port->regmap, port->base +
++				   MISC_BASE_OFFSET + TM_IO_DTEST4_SEL, val);
+ 	if (!ret)
+ 		return;
+ 

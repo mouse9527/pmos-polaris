@@ -1,0 +1,137 @@
+From 35bc3a9ad786745774a94795bcc8ddd7f57e3849 Mon Sep 17 00:00:00 2001
+From: Mouse <mouse@Mouses-MacBook-Pro.local>
+Date: Sun, 6 Dec 2026 22:07:25 +0800
+Subject: [PATCH 12/13] power: supply: qcom_smbx: make the fast charge current
+ limit configurable
+
+The driver writes a fixed 1.95A to FAST_CHARGE_CURRENT_CFG at probe.
+That is the battery charge current whenever the input can supply it.
+For a worn battery (node4's MIX 2S cell has about 1.0-1.2Ah left of
+3.4Ah) 1.95A is 1.6-2C, and it starts to matter once the input is no
+longer the bottleneck (USB PD at 9V).
+
+- New optional charger property qcom,fcc-max-microamp (100000-1950000,
+  default 1950000 = unchanged behaviour) sets the value written at probe.
+- Expose it as constant_charge_current_max (read/write). Writes are
+  accepted from 100mA up to the probe value, so userspace can lower it
+  at runtime (and raise it back) without a new DTB, but not exceed it.
+
+M-597 (mouse9527/k8s#507).
+---
+ drivers/power/supply/qcom_smbx.c | 52 +++++++++++++++++++++++++++++++-
+ 1 file changed, 51 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/power/supply/qcom_smbx.c b/drivers/power/supply/qcom_smbx.c
+index 3b2979a..ccf9d30 100644
+--- a/drivers/power/supply/qcom_smbx.c
++++ b/drivers/power/supply/qcom_smbx.c
+@@ -207,6 +207,10 @@ enum smb_generation {
+ #define CDP_CURRENT_UA					1500000
+ #define DCP_CURRENT_UA					1500000
+ #define CURRENT_MAX_UA					DCP_CURRENT_UA
++/* Fast charge current limit (FCC): previous fixed value, and the range we accept */
++#define FCC_DEFAULT_UA					1950000
++#define FCC_MIN_UA					100000
++#define FCC_MAX_UA					1950000
+ #define TYPEC_RP_DEF_UA					500000
+ #define TYPEC_RP_1P5_UA					1500000
+ #define TYPEC_RP_3P0_UA					3000000
+@@ -284,6 +288,7 @@ struct smb_chip {
+ 	bool icl_fault_protected;	/* ... and the suspend was read back */
+ 	bool user_suspend;		/* USB input suspend requested via status */
+ 	struct delayed_work icl_retry_work;
++	unsigned int fcc_max_ua;
+ };
+ 
+ struct smb_match_data {
+@@ -303,6 +308,7 @@ static enum power_supply_property smb_properties[] = {
+ 	POWER_SUPPLY_PROP_HEALTH,
+ 	POWER_SUPPLY_PROP_ONLINE,
+ 	POWER_SUPPLY_PROP_USB_TYPE,
++	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX,
+ };
+ 
+ static int smb_get_prop_usb_online(struct smb_chip *chip, int *val)
+@@ -469,6 +475,32 @@ static int smb_set_current_limit(struct smb_chip *chip, unsigned int val)
+ 			    val_raw);
+ }
+ 
++static int smb_get_fcc(struct smb_chip *chip, int *val)
++{
++	unsigned int raw;
++	int rc;
++
++	rc = regmap_read(chip->regmap, chip->base + FAST_CHARGE_CURRENT_CFG, &raw);
++	if (rc < 0)
++		return rc;
++
++	*val = (raw & FAST_CHARGE_CURRENT_SETTING_MASK) * CURRENT_SCALE_FACTOR;
++	return 0;
++}
++
++/* Battery fast charge current limit, capped by qcom,fcc-max-microamp */
++static int smb_set_fcc(struct smb_chip *chip, int val)
++{
++	if (val < FCC_MIN_UA || val > chip->fcc_max_ua) {
++		dev_err(chip->dev, "fast charge current %d uA outside %d-%u uA\n",
++			val, FCC_MIN_UA, chip->fcc_max_ua);
++		return -EINVAL;
++	}
++
++	return regmap_write(chip->regmap, chip->base + FAST_CHARGE_CURRENT_CFG,
++			    val / CURRENT_SCALE_FACTOR);
++}
++
+ /*
+  * Current the Type-C source advertises with its Rp, when we are the sink.
+  * Returns 0 when there is nothing to use (not attached, we are the source,
+@@ -1025,6 +1057,8 @@ static int smb_get_property(struct power_supply *psy,
+ 		return smb_get_prop_health(chip, &val->intval);
+ 	case POWER_SUPPLY_PROP_USB_TYPE:
+ 		return smb_apsd_get_charger_type(chip, &val->intval);
++	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX:
++		return smb_get_fcc(chip, &val->intval);
+ 	default:
+ 		dev_err(chip->dev, "invalid property: %d\n", psp);
+ 		return -EINVAL;
+@@ -1045,6 +1079,8 @@ static int smb_set_property(struct power_supply *psy,
+ 	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
+ 		/* kernel only: from the Type-C port driver */
+ 		return smb_set_source_limit(chip, psy, val->intval);
++	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX:
++		return smb_set_fcc(chip, val->intval);
+ 	default:
+ 		dev_err(chip->dev, "No setter for property: %d\n", psp);
+ 		return -EINVAL;
+@@ -1057,6 +1093,7 @@ static int smb_property_is_writable(struct power_supply *psy,
+ 	switch (psp) {
+ 	case POWER_SUPPLY_PROP_STATUS:
+ 	case POWER_SUPPLY_PROP_CURRENT_MAX:
++	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX:
+ 		return 1;
+ 	default:
+ 		return 0;
+@@ -1604,9 +1641,22 @@ static int smb_probe(struct platform_device *pdev)
+ 	 * fast charging rate. Once temperature monitoring is hooked up we
+ 	 * would expect this to be changed dynamically based on temperature
+ 	 * reporting.
++	 *
++	 * The board can lower it with qcom,fcc-max-microamp (e.g. for a
++	 * worn battery); it is also the upper bound for later writes to
++	 * constant_charge_current_max from userspace.
+ 	 */
++	chip->fcc_max_ua = FCC_DEFAULT_UA;
++	if (!device_property_read_u32(chip->dev, "qcom,fcc-max-microamp",
++				      &chip->fcc_max_ua) &&
++	    (chip->fcc_max_ua < FCC_MIN_UA || chip->fcc_max_ua > FCC_MAX_UA))
++		return dev_err_probe(chip->dev, -EINVAL,
++				     "qcom,fcc-max-microamp %u outside %d-%d\n",
++				     chip->fcc_max_ua, FCC_MIN_UA, FCC_MAX_UA);
++	dev_info(chip->dev, "fast charge current limit %u uA\n", chip->fcc_max_ua);
++
+ 	rc = regmap_write(chip->regmap, chip->base + FAST_CHARGE_CURRENT_CFG,
+-			  1950000 / CURRENT_SCALE_FACTOR);
++			  chip->fcc_max_ua / CURRENT_SCALE_FACTOR);
+ 	if (rc < 0)
+ 		return dev_err_probe(chip->dev, rc,
+ 				     "Couldn't write fast charge current cfg");

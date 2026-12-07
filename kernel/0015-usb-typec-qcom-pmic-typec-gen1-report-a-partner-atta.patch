@@ -1,0 +1,204 @@
+From 0eeb4fd990ddadb9128c2a02b5866df9771232ac Mon Sep 17 00:00:00 2001
+From: Mouse <mouse@Mouses-MacBook-Pro.local>
+Date: Mon, 7 Dec 2026 14:20:02 +0800
+Subject: [PATCH 15/15] usb: typec: qcom-pmic-typec: gen1: report a partner
+ attached before toggling
+
+GEN1 has a single aggregate type-c-change interrupt, edge triggered. If
+the partner is already attached when the port starts (cable plugged in
+at boot), the attach happened before the interrupt was enabled.
+Restarting toggling (disable, then the role again) does not make the
+hardware detach and re-attach either, so no edge follows and TCPM waits
+in TOGGLING forever: no attach, no PD contract, the charger keeps the
+500 mA "not sinking" input limit.
+
+Seen on polaris (PMI8998) with a self-powered dock on first boot of
+this kernel: TCPM log ends in "Start toggling" / TOGGLING,
+TYPE_C_STATUS_4 = 0x53 (attached, CC2, debounced, VBUS), the
+type-c-change interrupt count stays 0 while the PD PHY discards the
+dock's messages (msg-rx-discarded counting up).
+
+After toggling (re)starts, and once when the port starts (TCPM may have
+started toggling before the interrupt was enabled), read
+TYPE_C_STATUS_4 after 300 ms (longer than tCCDebounce). If a partner is
+attached and debounced, report it the way the interrupt handler does
+(VBUS on first observation, then CC). While the hardware is still
+debouncing or the read fails, retry up to 5 times. Nothing attached:
+nothing to do, a later attach raises the interrupt. A duplicate report
+is harmless, TCPM re-reads CC and the handler already reports CC on
+every aggregate event.
+
+The check runs only between port start and stop: port_stop clears the
+flag under the port lock, so start_toggling cannot re-arm it, then
+cancels the work synchronously before disabling the interrupt.
+
+M-597 (mouse9527/k8s#507): first r105 flash, 2026-12-07.
+---
+ .../tcpm/qcom/qcom_pmic_typec_port_gen1.c     | 103 ++++++++++++++++++
+ 1 file changed, 103 insertions(+)
+
+diff --git a/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port_gen1.c b/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port_gen1.c
+index a8e44ca..887ffe2 100644
+--- a/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port_gen1.c
++++ b/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port_gen1.c
+@@ -17,6 +17,7 @@
+ #include <linux/regulator/consumer.h>
+ #include <linux/slab.h>
+ #include <linux/usb/tcpm.h>
++#include <linux/workqueue.h>
+ 
+ #include "qcom_pmic_typec.h"
+ #include "qcom_pmic_typec_port.h"
+@@ -81,6 +82,13 @@
+ /* Interrupt numbers */
+ #define PMIC_TYPEC_CHANGE_IRQ                          0x0
+ 
++/*
++ * Attach check after toggling starts: longer than tCCDebounce (100-200 ms),
++ * retried while the hardware is still debouncing.
++ */
++#define GEN1_ATTACH_CHECK_MS                           300
++#define GEN1_ATTACH_CHECK_TRIES                        5
++
+ struct gen1_typec_port {
+ 	struct device           *dev;
+ 	struct tcpm_port        *tcpm_port;
+@@ -93,8 +101,29 @@ struct gen1_typec_port {
+ 	bool                    vbus_present;
+ 	bool                    vbus_valid;
+ 	struct mutex            lock; /* serializes register RMW and VBUS state */
++
++	/* see gen1_typec_attach_check_work(); both under lock */
++	struct delayed_work     attach_check_work;
++	bool                    attach_check_enabled;
++	unsigned int            attach_check_tries;
+ };
+ 
++/*
++ * Look at the attach state once more, a little after toggling started.
++ * Called with port->lock held.
++ */
++static void gen1_typec_schedule_attach_check(struct gen1_typec_port *port)
++{
++	lockdep_assert_held(&port->lock);
++
++	if (!port->attach_check_enabled)
++		return;
++
++	port->attach_check_tries = GEN1_ATTACH_CHECK_TRIES;
++	mod_delayed_work(system_wq, &port->attach_check_work,
++			 msecs_to_jiffies(GEN1_ATTACH_CHECK_MS));
++}
++
+ const struct pmic_typec_port_resources gen1_port_res = {
+ 	.nr_irqs = 1,
+ 	.irq_params = {
+@@ -451,6 +480,8 @@ static int gen1_typec_start_toggling(struct tcpc_dev *tcpc,
+ 		goto out;
+ 
+ 	ret = gen1_typec_set_power_role(port, role);
++	if (!ret)
++		gen1_typec_schedule_attach_check(port);
+ 
+ out:
+ 	mutex_unlock(&port->lock);
+@@ -498,6 +529,61 @@ static irqreturn_t gen1_typec_irq(int irq, void *data)
+ 	return IRQ_HANDLED;
+ }
+ 
++/*
++ * The aggregate type-c-change interrupt is edge triggered. If the partner
++ * was attached before the interrupt was enabled (cable plugged in at boot),
++ * restarting toggling (disable, then the role again) does not make the
++ * hardware detach and re-attach, so no edge follows and TCPM stays in
++ * TOGGLING: no attach, no PD, input limited to 500 mA. Seen on polaris with
++ * a self-powered dock: TYPE_C_STATUS_4 attached and debounced, interrupt
++ * count 0.
++ *
++ * So after toggling (re)starts, read the state once; if a partner is
++ * attached and debounced, report it like the interrupt does. A duplicate
++ * report is harmless: TCPM re-reads CC, and the interrupt handler already
++ * reports CC on every aggregate event.
++ */
++static void gen1_typec_attach_check_work(struct work_struct *work)
++{
++	struct gen1_typec_port *port =
++		container_of(to_delayed_work(work), struct gen1_typec_port,
++			     attach_check_work);
++	unsigned int status4;
++	bool notify = false;
++	int ret;
++
++	mutex_lock(&port->lock);
++
++	if (!port->attach_check_enabled)
++		goto out;
++
++	ret = regmap_read(port->regmap, port->base + TYPEC_STATUS_4_REG,
++			  &status4);
++	if (!ret && !(status4 & CC_ATTACHED))
++		goto out;	/* a later attach raises the interrupt */
++
++	if (ret || !(status4 & TYPEC_DEBOUNCE_DONE)) {
++		if (--port->attach_check_tries)
++			mod_delayed_work(system_wq, &port->attach_check_work,
++					 msecs_to_jiffies(GEN1_ATTACH_CHECK_MS));
++		else
++			dev_warn(port->dev,
++				 "attach check gave up: %s\n",
++				 ret ? "status read failed" : "not debounced");
++		goto out;
++	}
++
++	notify = true;
++
++out:
++	mutex_unlock(&port->lock);
++
++	if (notify) {
++		dev_dbg(port->dev, "partner attached when toggling started\n");
++		gen1_typec_irq(port->irq, port);
++	}
++}
++
+ static int gen1_typec_port_start(struct pmic_typec *tcpm,
+ 				 struct tcpm_port *tcpm_port)
+ {
+@@ -539,6 +625,15 @@ static int gen1_typec_port_start(struct pmic_typec *tcpm,
+ 	port->tcpm_port = tcpm_port;
+ 	enable_irq(port->irq);
+ 
++	/*
++	 * TCPM may have started toggling before this, with the interrupt
++	 * still disabled: check the attach state once now as well.
++	 */
++	mutex_lock(&port->lock);
++	port->attach_check_enabled = true;
++	gen1_typec_schedule_attach_check(port);
++	mutex_unlock(&port->lock);
++
+ 	return 0;
+ }
+ 
+@@ -546,6 +641,12 @@ static void gen1_typec_port_stop(struct pmic_typec *tcpm)
+ {
+ 	struct gen1_typec_port *port = tcpm->pmic_typec_port;
+ 
++	/* no new checks once this is cleared, then wait for a running one */
++	mutex_lock(&port->lock);
++	port->attach_check_enabled = false;
++	mutex_unlock(&port->lock);
++	cancel_delayed_work_sync(&port->attach_check_work);
++
+ 	disable_irq(port->irq);
+ 	port->tcpm_port = NULL;
+ }
+@@ -591,6 +692,8 @@ int qcom_pmic_typec_gen1_port_probe(struct platform_device *pdev,
+ 	port->regmap = regmap;
+ 	port->base = base;
+ 	mutex_init(&port->lock);
++	INIT_DELAYED_WORK(&port->attach_check_work,
++			  gen1_typec_attach_check_work);
+ 
+ 	ret = devm_request_threaded_irq(dev, port->irq, NULL,
+ 					gen1_typec_irq,
