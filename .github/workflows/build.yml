@@ -17,11 +17,12 @@ env:
   PMAPORTS_BRANCH: "v26.06"
   DEVICE: "xiaomi-polaris"
   KERNEL_PKG: "linux-postmarketos-qcom-sdm845"
-  KERNEL_PKGREL: "106"
+  KERNEL_PKGREL: "107"
   # M-577: own kernel release (uname -r), so the previous module tree can stay next to it
   # M-597: r105 (USB PD sink, Type-C Rp ICL, configurable fast charge current)
   # M-597: r106 (charge_behaviour inhibit-charge, Type-C attach present at boot)
-  KERNEL_LOCALVERSION: "-sdm845-r106"
+  # M-597: r107 (high current mode for the TCPM input current limit)
+  KERNEL_LOCALVERSION: "-sdm845-r107"
   # M-577: kernel package dir in pmaports v26.06 must be the one r102/r103 were built from
   # (commit 2b81e08d "upgrade kernel to 7.1rc1"); fail instead of silently building another kernel
   KERNEL_PKG_TREE: "50b5594912684e477eafaab541bf9afc9accfd9e"
@@ -197,7 +198,8 @@ jobs:
           if sudo grep -q 'of:N\*T\*Cqcom,pmi8998-typec' "$root/usr/lib/modules/$release/modules.alias"; then
             echo "ok module alias qcom,pmi8998-typec in modules.alias"
           else echo "MISSING module alias qcom,pmi8998-typec in modules.alias"; fi | tee -a firmware-check.txt
-          # M-597 r106: 0014 (charge_behaviour) and 0015 (gen1 attach check) are in the built modules.
+          # M-597 r106/r107: 0014 (charge_behaviour), 0015 (gen1 attach check) and 0016 (high current mode)
+          # are in the built modules.
           # Decompress to a file first: grep -q closing a pipe early would fail the step under pipefail.
           sudo apt-get install -y -qq zstd > /dev/null
           modchk() { # module path below kernel/, fixed string from the patch
@@ -210,6 +212,7 @@ jobs:
           {
             modchk drivers/power/supply/qcom_smbx.ko.zst "charging %s not confirmed"
             modchk drivers/usb/typec/tcpm/qcom/qcom_pmic_tcpm.ko.zst "attach check gave up"
+            modchk drivers/power/supply/qcom_smbx.ko.zst "USB input high current mode %s"
           } | tee -a firmware-check.txt
           if grep -q MISSING firmware-check.txt; then echo "firmware or DTB check failed, see firmware-check.txt"; exit 1; fi
 
