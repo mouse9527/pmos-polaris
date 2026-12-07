@@ -23,11 +23,10 @@ The [build workflow](.github/workflows/build.yml) runs on GitHub Actions. Nothin
 - `scripts/patch-firmware.py` adds `Xiaomi/polaris -> polaris` symlinks to `firmware-xiaomi-polaris` (pkgrel `100`). The kernel 7.x device tree asks for `qcom/sdm845/Xiaomi/polaris/*` and `qca/Xiaomi/polaris/*`, but the v26.06 package installs into `.../polaris/`.
 - After the image is built, the workflow extracts the config embedded in the kernel (IKCONFIG). It checks every option again and records the results in `kernel-options.txt`. It also checks the kernel release, the firmware paths, and the charger, fuel gauge and USB `dr_mode` nodes in the compiled DTB, and records the results in `firmware-check.txt`.
 - Each run publishes a GitHub release `build-<run>` with these files:
-  - `boot.img`
-  - `xiaomi-polaris.img.zst` (sparse rootfs for the `userdata` partition)
   - `linux-postmarketos-qcom-sdm845-<ver>-r<pkgrel>.apk` (kernel + modules + DTBs, for `apk add --allow-untrusted` on an installed phone)
   - `kernel.config`, `kernel-options.txt`, `firmware-check.txt`, `polaris.dtb` and `polaris.dts` (decompiled), `build-info.txt`
   - `SHA256SUMS`
+- The rootfs image (`xiaomi-polaris.img`) and `boot.img` are built and checked on every run but **not published** (M-613): the rootfs contains the user's password hash, and both contain proprietary Xiaomi/Qualcomm firmware. Their sha256 is recorded as `unpublished ...` lines in `build-info.txt`. The workflow refuses to publish if any `*.img*` file ends up in the release directory. For a fresh flash, build the image locally with the same workflow steps.
 
 The user password comes from the `PMOS_PASSWORD` repository secret.
 
@@ -38,10 +37,9 @@ The phone is not an A/B device. pmOS only writes the `boot` and `userdata` parti
 1. Connect the phone over USB to the always-on Linux host. Boot it into fastboot by holding Volume Down + Power.
 2. Run `fastboot oem device-info` and confirm the bootloader is unlocked.
 3. Back up the `persist`, `modemst1`, `modemst2` and `fsg` partitions. Use `fastboot boot` with a TWRP image; this boots TWRP temporarily without flashing it.
-4. Flash and reboot:
+4. Flash and reboot (`boot.img` and `xiaomi-polaris.img` from a local build, see above; they are not in the releases):
 
    ```sh
-   zstd -d xiaomi-polaris.img.zst
    fastboot flash boot boot.img
    fastboot flash userdata xiaomi-polaris.img
    fastboot reboot

@@ -179,12 +179,16 @@ jobs:
       - name: Collect artifacts
         run: |
           mkdir -p out
-          cp -L "/tmp/postmarketOS-export/boot.img" out/boot.img
-          cp -L "/tmp/postmarketOS-export/$DEVICE.img" "out/$DEVICE.img"
+          # M-613: the rootfs image and boot.img are built and checked above but not published:
+          # the rootfs has the user's password hash (/etc/shadow) and both carry proprietary
+          # Xiaomi/Qualcomm firmware. Only their sha256 goes into build-info.txt.
+          sums=$(cd /tmp/postmarketOS-export && sha256sum boot.img "$DEVICE.img")
+          echo "$sums" | sed 's/^/unpublished /' | tee -a build-info.txt
           cp kernel.config kernel-options.txt firmware-check.txt polaris.dts polaris.dtb build-info.txt out/
           echo "pmbootstrap $PMB_TAG, device $DEVICE, kernel $KERNEL_PKG r$KERNEL_PKGREL, $FW_PKG r$FW_PKGREL" >> out/build-info.txt
           find "$HOME/.local/var/pmbootstrap/packages" -name "$KERNEL_PKG-*-r$KERNEL_PKGREL.apk" -exec cp {} out/ \;
-          (cd out && zip -6 -m "$DEVICE.img.zip" "$DEVICE.img")
+          # M-613: nothing proprietary or secret may reach the (public) release
+          if find out -name '*.img*' | grep -q .; then echo "image file in out/, refusing to publish"; exit 1; fi
           (cd out && sha256sum * > SHA256SUMS && cat SHA256SUMS)
           ls -la out
 
