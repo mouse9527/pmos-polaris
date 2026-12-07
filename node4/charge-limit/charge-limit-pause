@@ -37,6 +37,10 @@ systemd-run --quiet --unit="$U" --on-active="${min}m" --timer-property=AccuracyS
 
 systemctl stop charge-limit.timer
 rm -f /run/charge-limit.state
+# M-597: charging may be inhibited (charge_behaviour) instead of the input suspended
+if [ -e "$CHG/charge_behaviour" ]; then
+	echo auto > "$CHG/charge_behaviour" || echo "WARN: could not set charge_behaviour=auto" >&2
+fi
 echo 1 > "$CHG/status" || echo "WARN: could not resume charging" >&2
 logger -t charge-limit -- "PAUSED for ${min} min (charging resumed); auto-restart armed ($U.timer)"
 echo "paused ${min} min; timer restarts at:"

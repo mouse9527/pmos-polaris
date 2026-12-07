@@ -1,8 +1,16 @@
 #!/bin/sh
 # charge-limit: stop charging at >= STOP %, resume below START % (M-576, node4 / MIX 2S).
-# Mechanism: qcom_smbx driver maps writes to pmi8998-charger/status onto the PMIC
-# USBIN_SUSPEND bit: "0" = suspend USB input (phone runs on battery),
-# non-zero = resume. The dock / NIC keep their own power; tested 2026-12-06.
+# Two ways to stop charging, chosen by METHOD in the conf (M-597):
+#   inhibit: pmi8998-charger/charge_behaviour = inhibit-charge (kernel r105 with
+#            0014 and later). Only the battery charging is switched off; the USB
+#            input stays on and supplies the phone, the battery rests.
+#   suspend: pmi8998-charger/status = 0 suspends the USB input (PMIC USBIN_SUSPEND
+#            bit); the phone runs from the battery. The only way on older kernels.
+#   METHOD=auto (default): inhibit if charge_behaviour offers inhibit-charge, else
+#   suspend. METHOD=inhibit falls back to suspend (with an error in the log) when
+#   inhibit-charge is missing or not confirmed, so the limit still holds.
+# Resuming always sets charge_behaviour = auto (if present) and status = 1.
+# The dock / NIC keep their own power; tested 2026-12-06.
 # Fail-safe: any read error -> resume charging.
 # M-593: if ICL_UA is set in the conf, the USB input current limit (current_max)
 # is re-applied on every run, charging or not (the driver resets it to the
@@ -19,6 +27,7 @@ TAG=${TAG:-charge-limit}
 
 STOP=80
 START=70
+METHOD=auto
 [ -r "$CONF" ] && . "$CONF"
 
 log() { logger -t "$TAG" -- "$*"; }
@@ -27,6 +36,7 @@ snap() {
 	echo "cap=$(cat $BAT/capacity 2>/dev/null)% bat_ua=$(cat $BAT/current_now 2>/dev/null)" \
 	     "vbat_uv=$(cat $BAT/voltage_now 2>/dev/null) temp=$(cat $BAT/temp 2>/dev/null)" \
 	     "chg=$(cat $CHG/status 2>/dev/null) online=$(cat $CHG/online 2>/dev/null)" \
+	     "behaviour=$(behaviour_now)" \
 	     "eth0_carrier=$(cat /sys/class/net/eth0/carrier 2>/dev/null)"
 }
 
@@ -105,24 +115,84 @@ set_icl() { # M-593: re-apply input current limit; read/write failure = failure
 	return $rc
 }
 
-set_input() { # $1 = suspend|resume, $2 = reason
-	# The register is re-written every run (idempotent) so an external reset
-	# (charger replug, driver reload) is corrected; only transitions are logged.
-	if [ "$1" = suspend ]; then v=0; else v=1; fi
-	before=$(snap)
-	if echo "$v" > "$CHG/status" 2>/dev/null; then
-		if [ "$(cat "$STATE" 2>/dev/null)" != "$1" ]; then
-			echo "$1" > "$STATE"
-			sleep 5   # let the fuel gauge current settle
-			log "$1 charging ($2); before: $before; after: $(snap)"
-		fi
-		# ICL is kept right in both states (the setting is just a register while
-		# USBIN is suspended), so it is correct right after boot / replug too.
-		set_icl || return 1
-		return 0
+# charge_behaviour (M-597): the current value is the one in brackets, e.g.
+# "auto [inhibit-charge]". Empty if the attribute does not exist.
+behaviour_now() {
+	sed -n 's/.*\[\([a-z-]*\)\].*/\1/p' "$CHG/charge_behaviour" 2>/dev/null
+}
+behaviour_ok() { # inhibit-charge is offered
+	[ -w "$CHG/charge_behaviour" ] && grep -q 'inhibit-charge' "$CHG/charge_behaviour" 2>/dev/null
+}
+set_behaviour() { # $1 = auto|inhibit-charge; success only if read back
+	[ "$(behaviour_now)" = "$1" ] && return 0
+	echo "$1" > "$CHG/charge_behaviour" 2>/dev/null || return 1
+	[ "$(behaviour_now)" = "$1" ]
+}
+stop_method() { # -> inhibit|suspend (errors go to the log, not stdout)
+	case "$METHOD" in
+		suspend) echo suspend ;;
+		auto) if behaviour_ok; then echo inhibit; else echo suspend; fi ;;
+		inhibit)
+			if behaviour_ok; then echo inhibit; else
+				log "ERROR: METHOD=inhibit, but $CHG/charge_behaviour offers no inhibit-charge; suspending the USB input instead"
+				echo suspend
+			fi ;;
+		*) log "ERROR: bad METHOD='$METHOD'; suspending the USB input"; echo suspend ;;
+	esac
+}
+set_usbin() { # $1 = 0 (suspend) | 1 (on); writes only if the PMIC bit differs
+	# USBIN_CMD_IL 0x1340 bit0 = suspend. Unreadable -> write anyway (idempotent).
+	# Avoids a write (and, on r105+, a power supply change event) every minute.
+	if v=$(reg 0x1340); then
+		if [ "$1" = 0 ] && [ $((v & 1)) -eq 1 ]; then return 0; fi
+		if [ "$1" = 1 ] && [ $((v & 1)) -eq 0 ]; then return 0; fi
 	fi
-	log "ERROR: write $v to $CHG/status failed ($1, $2) -> $(snap)"
-	return 1
+	echo "$1" > "$CHG/status" 2>/dev/null
+}
+
+set_input() { # $1 = suspend|resume, $2 = reason
+	# The wanted state is re-checked every run so an external reset (charger
+	# replug, driver reload, reboot) is corrected; only transitions are logged.
+	before=$(snap)
+	irc=0   # not rc: set_icl uses rc (sh variables are global)
+	if [ "$1" = suspend ]; then
+		how=$(stop_method)
+		if [ "$how" = inhibit ]; then
+			if set_behaviour inhibit-charge; then
+				# keep (or put back) the USB input on: it supplies the phone
+				if ! set_usbin 1; then
+					log "ERROR: charging inhibited, but USB input resume (status=1) failed ($2) -> $(snap)"
+					irc=1
+				fi
+			else
+				log "ERROR: charge_behaviour=inhibit-charge not confirmed (now '$(behaviour_now)'); suspending the USB input instead ($2)"
+				how=suspend
+			fi
+		fi
+		if [ "$how" = suspend ] && ! set_usbin 0; then
+			log "ERROR: write 0 to $CHG/status failed ($1, $2) -> $(snap)"
+			return 1
+		fi
+	else
+		how=on
+		if [ -e "$CHG/charge_behaviour" ] && ! set_behaviour auto; then
+			log "ERROR: charge_behaviour=auto not confirmed (now '$(behaviour_now)') ($2)"
+			irc=1
+		fi
+		if ! set_usbin 1; then
+			log "ERROR: write 1 to $CHG/status failed ($1, $2) -> $(snap)"
+			return 1
+		fi
+	fi
+	if [ "$(cat "$STATE" 2>/dev/null)" != "$1 $how" ]; then
+		echo "$1 $how" > "$STATE"
+		sleep 5   # let the fuel gauge current settle
+		log "$1 charging ($how; $2); before: $before; after: $(snap)"
+	fi
+	# ICL is kept right in all states (the setting is just a register while
+	# USBIN is suspended), so it is correct right after boot / replug too.
+	set_icl || return 1
+	return $irc
 }
 
 # Charger driver not probed yet (early boot): nothing to do this round.
@@ -146,6 +216,7 @@ if [ "$START" -ge "$STOP" ]; then
 fi
 
 cur=$(cat "$STATE" 2>/dev/null)
+cur=${cur%% *}   # "suspend <method>" | "resume on"
 
 if [ "$cap" -ge "$STOP" ]; then
 	set_input suspend "cap ${cap}% >= ${STOP}%" || exit 1
