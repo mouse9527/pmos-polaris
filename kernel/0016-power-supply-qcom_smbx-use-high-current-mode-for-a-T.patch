@@ -1,0 +1,235 @@
+From 1c0fe9a3ac91fa8db8a792dc3969276d274e1987 Mon Sep 17 00:00:00 2001
+From: Mouse <mouse@Mouses-MacBook-Pro.local>
+Date: Mon, 7 Dec 2026 18:10:28 +0800
+Subject: [PATCH] power: supply: qcom_smbx: use high current mode for a TCPM
+ current limit
+
+With the PMI8998 Type-C port driver bound, the USB input current limit
+follows what TCPM allows and is written to USBIN_CURRENT_LIMIT_CFG. The
+init sequence however leaves the input in USB 5/1 mode
+(USBIN_MODE_CHG_BIT clear, USB51_MODE_BIT set), and in that mode the
+PMIC only uses USBIN_CURRENT_LIMIT_CFG once APSD has classified the
+port. On the Xiaomi Mi Mix 2S a PD hard reset bounced VBUS, APSD did not
+complete afterwards (APSD_STATUS 0), and a 5V 2A contract was limited to
+500mA: USBIN_CURRENT_LIMIT_CFG 2A, ICL_STATUS 500mA, USBIN_ICL_OPTIONS
+0x02.
+
+Downstream (smblib_set_icl_current()) selects high current mode and sets
+ICL_OVERRIDE_AFTER_APSD (USBIN_LOAD_CFG in the USBIN peripheral)
+whenever it has a current limit of its own from PD or Type-C Rp. Do the
+same while TCPM reports a current: the limit in USBIN_CURRENT_LIMIT_CFG
+is written and read back first, then the override and the mode are set
+and read back. Without a TCPM current (not sinking, default Rp) restore
+the values found after the init, so BC1.2 behaves as before. Without a
+bound port driver nothing changes.
+
+Both states are safe (without high current mode the limit is at most
+the USB 5/1 one, with it the confirmed USBIN_CURRENT_LIMIT_CFG), so a
+failed write only logs and is retried every second.
+
+USBIN_LOAD_CFG is defined as 0x65 (the charger peripheral) and only
+used by the SMB5 init sequence; downstream has it at USBIN_BASE + 0x65.
+It is left as it is here and SMB2 uses its own define.
+
+M-597 (mouse9527/k8s#507): Owner decision 2026-12-07, patch 0016.
+---
+ drivers/power/supply/qcom_smbx.c | 120 +++++++++++++++++++++++++++++--
+ 1 file changed, 115 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/power/supply/qcom_smbx.c b/drivers/power/supply/qcom_smbx.c
+index 2a422c8..fbc933f 100644
+--- a/drivers/power/supply/qcom_smbx.c
++++ b/drivers/power/supply/qcom_smbx.c
+@@ -123,6 +123,13 @@ enum smb_generation {
+ #define USBIN_LOAD_CFG					0x65
+ #define ICL_OVERRIDE_AFTER_APSD_BIT			BIT(4)
+ 
++/*
++ * The USBIN peripheral copy of USBIN_LOAD_CFG (downstream USBIN_LOAD_CFG_REG,
++ * USBIN_BASE + 0x65). Only used for SMB2; USBIN_LOAD_CFG above is left as
++ * it is for SMB5.
++ */
++#define SMB2_USBIN_LOAD_CFG				0x365
++
+ #define USBIN_ICL_OPTIONS				0x366
+ #define USB51_MODE_BIT					BIT(1)
+ #define USBIN_MODE_CHG_BIT				BIT(0)
+@@ -288,6 +295,11 @@ struct smb_chip {
+ 	bool icl_fault_protected;	/* ... and the suspend was read back */
+ 	bool user_suspend;		/* USB input suspend requested via status */
+ 	struct delayed_work icl_retry_work;
++	/* SMB2: high current mode + ICL override, see smb2_set_icl_hc_locked() */
++	bool icl_hc;			/* requested by the last ICL update */
++	bool icl_hc_known;		/* ... and read back from the registers */
++	unsigned int icl_mode_base;	/* USBIN_MODE_CHG_BIT after the init */
++	unsigned int icl_load_base;	/* ICL_OVERRIDE_AFTER_APSD_BIT after the init */
+ 	unsigned int fcc_max_ua;
+ };
+ 
+@@ -735,8 +747,9 @@ static int smb_write_icl_locked(struct smb_chip *chip, unsigned int ua)
+  *         during a transition, or the Rp current of a non-PD source).
+  */
+ static unsigned int smb_icl_from_source(struct smb_chip *chip, int limit,
+-					const char **why)
++					const char **why, bool *hc)
+ {
++	*hc = false;
+ 	if (limit < 0) {
+ 		*why = "TCPM not sinking";
+ 		return SDP_CURRENT_UA;
+@@ -747,10 +760,84 @@ static unsigned int smb_icl_from_source(struct smb_chip *chip, int limit,
+ 		return min_t(unsigned int, chip->bc12_ua, DCP_CURRENT_UA);
+ 	}
+ 	*why = "TCPM current limit";
++	*hc = true;
+ 	/* drawing less than allowed is fine; 4.8A is the register maximum */
+ 	return min_t(unsigned int, limit, 4800000);
+ }
+ 
++/*
++ * SMB2 only. The init sequence leaves the USB input in USB 5/1 mode
++ * (USBIN_MODE_CHG_BIT clear): there the PMIC limits the input to the
++ * 100/500/900mA of USBIN_ICL_OPTIONS and uses USBIN_CURRENT_LIMIT_CFG only
++ * once APSD has classified the port. When APSD does not complete (seen on
++ * the Xiaomi Mi Mix 2S after a PD hard reset bounced VBUS), a 2A PD
++ * contract stays at 500mA: ICL_STATUS 500mA while USBIN_CURRENT_LIMIT_CFG
++ * holds 2A.
++ *
++ * Downstream (smblib_set_icl_current()) selects high current mode and sets
++ * ICL_OVERRIDE_AFTER_APSD whenever it has a limit of its own (PD, Type-C
++ * Rp). Do the same while TCPM reports a current, and restore the values
++ * found after the init otherwise. Callers confirm the limit in
++ * USBIN_CURRENT_LIMIT_CFG before selecting high current mode.
++ *
++ * Both states are safe: without high current mode the PMIC limit is at
++ * most the USB 5/1 one, with it USBIN_CURRENT_LIMIT_CFG, which already
++ * holds the confirmed limit. So a failure only logs and retries.
++ * Called with icl_lock held. Returns 0 once the registers read back as
++ * requested.
++ */
++static int smb2_set_icl_hc_locked(struct smb_chip *chip, bool on)
++{
++	unsigned int mode = on ? USBIN_MODE_CHG_BIT : chip->icl_mode_base;
++	unsigned int load = on ? ICL_OVERRIDE_AFTER_APSD_BIT : chip->icl_load_base;
++	unsigned int opt = 0, cfg = 0;
++	int rc;
++
++	if (chip->gen != SMB2)
++		return 0;
++	if (chip->icl_hc_known && chip->icl_hc == on)
++		return 0;
++
++	chip->icl_hc = on;
++	chip->icl_hc_known = false;
++
++	/* the override first when entering, the mode first when leaving */
++	if (on) {
++		rc = regmap_update_bits(chip->regmap, chip->base + SMB2_USBIN_LOAD_CFG,
++					ICL_OVERRIDE_AFTER_APSD_BIT, load);
++		if (!rc)
++			rc = regmap_update_bits(chip->regmap, chip->base + USBIN_ICL_OPTIONS,
++						USBIN_MODE_CHG_BIT, mode);
++	} else {
++		rc = regmap_update_bits(chip->regmap, chip->base + USBIN_ICL_OPTIONS,
++					USBIN_MODE_CHG_BIT, mode);
++		if (!rc)
++			rc = regmap_update_bits(chip->regmap, chip->base + SMB2_USBIN_LOAD_CFG,
++						ICL_OVERRIDE_AFTER_APSD_BIT, load);
++	}
++	if (!rc)
++		rc = regmap_read(chip->regmap, chip->base + USBIN_ICL_OPTIONS, &opt);
++	if (!rc)
++		rc = regmap_read(chip->regmap, chip->base + SMB2_USBIN_LOAD_CFG, &cfg);
++	if (!rc && ((opt & USBIN_MODE_CHG_BIT) != mode ||
++		    (cfg & ICL_OVERRIDE_AFTER_APSD_BIT) != load))
++		rc = -EIO;
++
++	if (rc) {
++		dev_warn_ratelimited(chip->dev,
++				     "USB input high current mode %s not confirmed: %d\n",
++				     on ? "on" : "off", rc);
++		mod_delayed_work(system_wq, &chip->icl_retry_work,
++				 msecs_to_jiffies(1000));
++		return rc;
++	}
++
++	chip->icl_hc_known = true;
++	dev_info(chip->dev, "USB input high current mode %s (ICL options 0x%02x, load cfg 0x%02x)\n",
++		 on ? "on" : "off", opt, cfg);
++	return 0;
++}
++
+ /*
+  * Program the USB input current limit. Called with icl_lock held.
+  *
+@@ -767,12 +854,13 @@ static int smb_apply_icl_locked(struct smb_chip *chip)
+ 	struct smb_tcpm_state st = { .np = chip->typec_np };
+ 	unsigned int icl, cap = 0, rp_ua = 0;
+ 	const char *why;
++	bool hc = false;
+ 	int rc;
+ 
+ 	lockdep_assert_held(&chip->icl_lock);
+ 
+ 	if (chip->source_known) {
+-		icl = cap = smb_icl_from_source(chip, chip->source_ua, &why);
++		icl = cap = smb_icl_from_source(chip, chip->source_ua, &why, &hc);
+ 	} else {
+ 		if (chip->typec_np)
+ 			power_supply_for_each_psy(&st, smb_tcpm_psy_read);
+@@ -791,7 +879,7 @@ static int smb_apply_icl_locked(struct smb_chip *chip)
+ 		} else {
+ 			icl = cap = smb_icl_from_source(chip,
+ 					st.online ? max(st.current_max, 0) : -1,
+-					&why);
++					&why, &hc);
+ 		}
+ 	}
+ 
+@@ -801,7 +889,11 @@ static int smb_apply_icl_locked(struct smb_chip *chip)
+ 			 icl, why, chip->bc12_ua);
+ 	chip->icl_ua = icl;
+ 
+-	return smb_write_icl_locked(chip, icl);
++	rc = smb_write_icl_locked(chip, icl);
++	/* high current mode only with the TCPM limit confirmed in the register */
++	smb2_set_icl_hc_locked(chip, hc && !rc);
++
++	return rc;
+ }
+ 
+ static void smb_update_icl(struct smb_chip *chip)
+@@ -848,7 +940,7 @@ static void smb_icl_retry_work(struct work_struct *work)
+ 					     struct smb_chip, icl_retry_work);
+ 
+ 	mutex_lock(&chip->icl_lock);
+-	if (chip->icl_fault)
++	if (chip->icl_fault || !chip->icl_hc_known)
+ 		smb_apply_icl_locked(chip);
+ 	mutex_unlock(&chip->icl_lock);
+ }
+@@ -1629,6 +1721,24 @@ static int smb_probe(struct platform_device *pdev)
+ 	if (rc < 0)
+ 		return rc;
+ 
++	/* what smb2_set_icl_hc_locked() restores when TCPM has no limit */
++	chip->icl_hc_known = true;
++	if (chip->gen == SMB2) {
++		rc = regmap_read(chip->regmap, chip->base + USBIN_ICL_OPTIONS,
++				 &chip->icl_mode_base);
++		if (!rc)
++			rc = regmap_read(chip->regmap,
++					 chip->base + SMB2_USBIN_LOAD_CFG,
++					 &chip->icl_load_base);
++		if (rc < 0)
++			return dev_err_probe(chip->dev, rc,
++					     "Couldn't read the ICL mode\n");
++		chip->icl_mode_base &= USBIN_MODE_CHG_BIT;
++		chip->icl_load_base &= ICL_OVERRIDE_AFTER_APSD_BIT;
++		chip->icl_hc = chip->icl_mode_base &&
++			       chip->icl_load_base;
++	}
++
+ 	supply_config.drv_data = chip;
+ 	supply_config.fwnode = dev_fwnode(&pdev->dev);
+ 
