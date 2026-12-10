@@ -17,12 +17,13 @@ env:
   PMAPORTS_BRANCH: "v26.06"
   DEVICE: "xiaomi-polaris"
   KERNEL_PKG: "linux-postmarketos-qcom-sdm845"
-  KERNEL_PKGREL: "107"
+  KERNEL_PKGREL: "108"
   # M-577: own kernel release (uname -r), so the previous module tree can stay next to it
   # M-597: r105 (USB PD sink, Type-C Rp ICL, configurable fast charge current)
   # M-597: r106 (charge_behaviour inhibit-charge, Type-C attach present at boot)
   # M-597: r107 (high current mode for the TCPM input current limit)
-  KERNEL_LOCALVERSION: "-sdm845-r107"
+  # M-723: r108 (CVE-2026-52910: upstream 18fc650c, reuseport cBPF prog freed after RCU grace period)
+  KERNEL_LOCALVERSION: "-sdm845-r108"
   # M-577: kernel package dir in pmaports v26.06 must be the one r102/r103 were built from
   # (commit 2b81e08d "upgrade kernel to 7.1rc1"); fail instead of silently building another kernel
   KERNEL_PKG_TREE: "50b5594912684e477eafaab541bf9afc9accfd9e"
@@ -143,6 +144,17 @@ jobs:
           if [ "$release" = "$want" ] && grep -qx "CONFIG_LOCALVERSION=\"$KERNEL_LOCALVERSION\"" kernel.config \
              && sudo test -s "$root/usr/lib/modules/$release/modules.dep"; then echo "ok kernel.release $release"
           else echo "MISSING kernel.release $release (want $want)"; fi | tee -a kernel-options.txt
+          # M-723: the CVE-2026-52910 fix (0017, upstream 18fc650c) is in the built kernel.
+          # With DEBUG_INFO_BTF the decompressed Image carries every non-inlined function name in its BTF
+          # strings. The fix adds the RCU callback sk_reuseport_prog_free_rcu; sk_filter_release_rcu is the
+          # same kind of static RCU callback in the same file and shows the check can see such names.
+          # r107 (checked on node4, 2026-12-10): control present, fix absent.
+          gzip -dc vmlinuz > Image
+          for sym in sk_filter_release_rcu sk_reuseport_prog_free_rcu; do
+            if grep -a -q -F "$sym" Image; then echo "ok kernel symbol $sym"
+            else echo "MISSING kernel symbol $sym"; fi
+          done | tee -a kernel-options.txt
+          rm -f Image
           if grep -q MISSING kernel-options.txt; then echo "kernel options missing, see kernel-options.txt"; exit 1; fi
           # M-545: firmware package with the Xiaomi/polaris symlinks
           sudo grep -A1 -x "P:$FW_PKG" "$root/lib/apk/db/installed" | tee -a build-info.txt
