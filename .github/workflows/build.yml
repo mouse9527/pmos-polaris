@@ -17,13 +17,14 @@ env:
   PMAPORTS_BRANCH: "v26.06"
   DEVICE: "xiaomi-polaris"
   KERNEL_PKG: "linux-postmarketos-qcom-sdm845"
-  KERNEL_PKGREL: "108"
+  KERNEL_PKGREL: "109"
   # M-577: own kernel release (uname -r), so the previous module tree can stay next to it
   # M-597: r105 (USB PD sink, Type-C Rp ICL, configurable fast charge current)
   # M-597: r106 (charge_behaviour inhibit-charge, Type-C attach present at boot)
   # M-597: r107 (high current mode for the TCPM input current limit)
   # M-723: r108 (CVE-2026-52910: upstream 18fc650c, reuseport cBPF prog freed after RCU grace period)
-  KERNEL_LOCALVERSION: "-sdm845-r108"
+  # M-912: r109 (ramoops region in the polaris DT, hung task / soft / hard lockup detection, warnings only)
+  KERNEL_LOCALVERSION: "-sdm845-r109"
   # M-577: kernel package dir in pmaports v26.06 must be the one r102/r103 were built from
   # (commit 2b81e08d "upgrade kernel to 7.1rc1"); fail instead of silently building another kernel
   KERNEL_PKG_TREE: "50b5594912684e477eafaab541bf9afc9accfd9e"
@@ -155,6 +156,12 @@ jobs:
             else echo "MISSING kernel symbol $sym"; fi
           done | tee -a kernel-options.txt
           rm -f Image
+          # M-912: the detectors only warn, and the hung task timeout stays 120 s. These are numbers,
+          # so kernel/cilium.config cannot enforce them; check them here.
+          for want in CONFIG_DEFAULT_HUNG_TASK_TIMEOUT=120 CONFIG_BOOTPARAM_HUNG_TASK_PANIC=0 CONFIG_BOOTPARAM_SOFTLOCKUP_PANIC=0; do
+            if grep -qx "$want" kernel.config; then echo "ok $want"
+            else echo "MISSING $want (have: $(grep -E "^${want%%=*}=" kernel.config || echo none))"; fi
+          done | tee -a kernel-options.txt
           if grep -q MISSING kernel-options.txt; then echo "kernel options missing, see kernel-options.txt"; exit 1; fi
           # M-545: firmware package with the Xiaomi/polaris symlinks
           sudo grep -A1 -x "P:$FW_PKG" "$root/lib/apk/db/installed" | tee -a build-info.txt
@@ -205,6 +212,9 @@ jobs:
             check "$typec/connector caps-0 sink-pdos" "$(get x "$typec/connector/capabilities/caps-0" sink-pdos)" 401912c
             check "$typec/connector caps-1 sink-pdos" "$(get x "$typec/connector/capabilities/caps-1" sink-pdos)" "401912c 2d096"
             check "$chg qcom,fcc-max-microamp" "$(get u "$chg" qcom,fcc-max-microamp)" 700000
+            # M-912: ramoops region (0018) and no other reserved-memory region on top of it.
+            # The block's exit status is lost in the pipe to tee, so a crash must print MISSING itself.
+            python3 -I scripts/check-ramoops-dtb.py polaris.dtb || echo "MISSING dtb ramoops check did not finish (exit $?)"
           } | tee -a firmware-check.txt
           # M-597: the Type-C module in the image knows the PMI8998 port
           if sudo grep -q 'of:N\*T\*Cqcom,pmi8998-typec' "$root/usr/lib/modules/$release/modules.alias"; then
