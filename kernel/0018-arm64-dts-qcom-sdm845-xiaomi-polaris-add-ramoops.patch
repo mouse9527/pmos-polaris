@@ -1,0 +1,47 @@
+From 1693855e39522dcb3d7d73cfa8544efbaacdc4e0 Mon Sep 17 00:00:00 2001
+From: Mouse Wang <34568564+mouse9527@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 10:29:44 +0800
+Subject: [PATCH] arm64: dts: qcom: sdm845-xiaomi-polaris: add ramoops
+
+node4 has reset several times without leaving any kernel log behind:
+CONFIG_PSTORE_RAM is built in, but the polaris DT has no ramoops region,
+so ramoops never probes (mem_size=0) and /sys/fs/pstore stays empty.
+
+Reserve 4 MiB at 0xac300000 for ramoops, with the same address and
+layout as the other sdm845 phones in mainline
+(sdm845-oneplus-common.dtsi): 256 KiB dmesg records, 256 KiB console,
+256 KiB ftrace, 2 MiB pmsg, 16-byte ECC.
+
+On polaris this range is plain System RAM today: it does not overlap any
+reserved-memory node of the compiled DT (build-25), the running r108
+kernel lists 98000000-bfffbfff as System RAM in /proc/iomem, and the
+dynamic regions (mpss-metadata, fastrpc) are allocated after static
+reservations. Whether the bootloader keeps this RAM across a reset on
+polaris is not verified; that is checked on the phone after the flash.
+
+M-912 (M-738 batch 3), mouse9527/k8s#631.
+---
+ arch/arm64/boot/dts/qcom/sdm845-xiaomi-polaris.dts | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sdm845-xiaomi-polaris.dts b/arch/arm64/boot/dts/qcom/sdm845-xiaomi-polaris.dts
+index fbf982c..5591ff5 100644
+--- a/arch/arm64/boot/dts/qcom/sdm845-xiaomi-polaris.dts
++++ b/arch/arm64/boot/dts/qcom/sdm845-xiaomi-polaris.dts
+@@ -104,6 +104,16 @@
+ 			no-map;
+ 		};
+ 
++		ramoops: ramoops@ac300000 {
++			compatible = "ramoops";
++			reg = <0 0xac300000 0 0x400000>;
++			record-size = <0x40000>;
++			console-size = <0x40000>;
++			ftrace-size = <0x40000>;
++			pmsg-size = <0x200000>;
++			ecc-size = <16>;
++		};
++
+ 		rmtfs_mem: memory@f6301000 {
+ 			compatible = "qcom,rmtfs-mem";
+ 			reg = <0 0xf6301000 0 0x200000>;
