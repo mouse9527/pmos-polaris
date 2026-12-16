@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """M-577: read-only check of a polaris boot image before rebooting into it.
 
-Usage: check-bootimg.py <boot.img or boot partition> [<expected dtb>]
+Usage: [WANT_RELEASE=<uname -r>] [WANT_CMDLINE="arg ..."] [NO_CMDLINE="arg ..."]
+       check-bootimg.py <boot.img or boot partition> [<expected dtb>]
 
 Runs on the phone (python3 only, no dtc/fdtget there) or on a PC. Opens the
 input read-only. Exit code 0 only if every check passes; any read or parse
@@ -12,12 +13,18 @@ Checks:
 - kernel = Image.gz + exactly one appended DTB.
 - DTB /soc@0/usb@a6f8800/usb@a600000 dr_mode == "host".
 - cmdline has pmos_boot_uuid / pmos_root_uuid of node4's install.
+- (M-905) with $WANT_RELEASE: the kernel in the image is that release
+  (its "Linux version <release> " banner), e.g.
+  WANT_RELEASE=7.1.0-rc1-sdm845-r110 before rebooting into r110.
+- (M-905) cmdline has every argument listed in $WANT_CMDLINE and none of
+  those in $NO_CMDLINE, e.g. WANT_CMDLINE="irqchip.gicv3_pseudo_nmi=1".
 - With <expected dtb>: the appended DTB is byte-identical to it
   (e.g. /boot/dtbs/qcom/sdm845-xiaomi-polaris.dtb or polaris.dtb from CI).
 Prints sha256 of the image part (header .. end of payload), which is what a
 boot partition read-back has to match.
 """
 import hashlib
+import os
 import struct
 import sys
 import zlib
@@ -89,9 +96,12 @@ def main():
 
     check("image id", sha.digest().ljust(32, b"\0") == data[576:608])
     d = zlib.decompressobj(16 + zlib.MAX_WBITS)
-    d.decompress(kernel)
+    image = d.decompress(kernel)
     dtb = d.unused_data
     check("Image.gz complete", d.eof)
+    rel = os.environ.get("WANT_RELEASE", "")
+    if rel:
+        check(f"kernel release {rel}", b"Linux version " + rel.encode() + b" " in image)
     single = dtb[:4] == b"\xd0\x0d\xfe\xed" and struct.unpack(">I", dtb[4:8])[0] == len(dtb)
     check("exactly one appended DTB", single)
     if single:
@@ -105,6 +115,10 @@ def main():
     cmdline = data[64:64 + 512].rstrip(b"\0").decode(errors="replace")
     for u in UUIDS:
         check(f"cmdline {u}", u in cmdline.split())
+    for a in os.environ.get("WANT_CMDLINE", "").split():
+        check(f"cmdline {a}", a in cmdline.split())
+    for a in os.environ.get("NO_CMDLINE", "").split():
+        check(f"cmdline without {a}", a not in cmdline.split())
     print(f"image size {end}")
     print(f"image sha256 {hashlib.sha256(data).hexdigest()}")
     print("RESULT " + ("PASS" if ok else "FAIL"))

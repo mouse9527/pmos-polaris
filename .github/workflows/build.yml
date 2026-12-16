@@ -17,14 +17,15 @@ env:
   PMAPORTS_BRANCH: "v26.06"
   DEVICE: "xiaomi-polaris"
   KERNEL_PKG: "linux-postmarketos-qcom-sdm845"
-  KERNEL_PKGREL: "109"
+  KERNEL_PKGREL: "110"
   # M-577: own kernel release (uname -r), so the previous module tree can stay next to it
   # M-597: r105 (USB PD sink, Type-C Rp ICL, configurable fast charge current)
   # M-597: r106 (charge_behaviour inhibit-charge, Type-C attach present at boot)
   # M-597: r107 (high current mode for the TCPM input current limit)
   # M-723: r108 (CVE-2026-52910: upstream 18fc650c, reuseport cBPF prog freed after RCU grace period)
   # M-912: r109 (ramoops region in the polaris DT, hung task / soft / hard lockup detection, warnings only)
-  KERNEL_LOCALVERSION: "-sdm845-r109"
+  # M-905: r110 (ARM64_PSEUDO_NMI, off unless irqchip.gicv3_pseudo_nmi=1; stack of a CPU stuck with IRQs masked)
+  KERNEL_LOCALVERSION: "-sdm845-r110"
   # M-577: kernel package dir in pmaports v26.06 must be the one r102/r103 were built from
   # (commit 2b81e08d "upgrade kernel to 7.1rc1"); fail instead of silently building another kernel
   KERNEL_PKG_TREE: "50b5594912684e477eafaab541bf9afc9accfd9e"
